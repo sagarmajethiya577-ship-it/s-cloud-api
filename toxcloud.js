@@ -1,5 +1,5 @@
 const TOXCLOUD_API_URL =
-    "https://cloud.azonahub.biz/api/upload";
+    "https://api.toxcloud.shop/api/upload";
 
 export async function uploadToToxCloud(
     googleDriveFileId,

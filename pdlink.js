@@ -1,5 +1,5 @@
 const PDLINK_BASE =
-    "https://api.pdlink.site";
+    "https://api.pdlink.xyz";
 
 
 // ==================================================
