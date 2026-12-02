@@ -25,8 +25,53 @@ function robustBase64Decode(str) {
 // UPLOAD FILE TO DRIVETOT
 // --------------------------------------------------
 
-// Classify only an explicit negative provider response. A missing ID alone
-// is not proof of rejection. Never log raw provider bodies or request URLs.
+// DriveTot key pool: original key, any DRIVETOT_API_KEY_1, _2, _3 ...
+// secrets (no fixed number of keys), plus optional JSON/CSV DRIVETOT_API_KEYS.
+// All credentials remain private Worker environment secrets.
+function drivetotApiKeys(env) {
+    const raw = String(env.DRIVETOT_API_KEYS || "").trim();
+    let candidates = [];
+    if (raw) {
+        if (raw.startsWith("[")) {
+            try { candidates = JSON.parse(raw); }
+            catch { throw new Error("DRIVETOT_API_KEYS must be a valid JSON array."); }
+            if (!Array.isArray(candidates) || candidates.some(k => typeof k !== "string")) {
+                throw new Error("DRIVETOT_API_KEYS must be an array of strings.");
+            }
+        } else {
+            candidates = raw.split(/[,\n\r]+/);
+        }
+    }
+    // Adding a new key only needs: wrangler secret put DRIVETOT_API_KEY_42
+    // Old keys are unaffected; the numeric suffix can be any positive integer.
+    const numbered = Object.keys(env)
+        .filter(name => /^DRIVETOT_API_KEY_[1-9][0-9]*$/.test(name))
+        .sort((a, b) => Number(a.slice(17)) - Number(b.slice(17)));
+    if (env.DRIVETOT_API_KEY) candidates.unshift(env.DRIVETOT_API_KEY);
+    for (const name of numbered) candidates.push(env[name]);
+    const unique = [];
+    const seen = new Set();
+    for (const item of candidates) {
+        const key = String(item).trim();
+        if (key && !seen.has(key)) { seen.add(key); unique.push(key); }
+    }
+    if (!unique.length) throw new Error("DRIVETOT_API_KEYS or DRIVETOT_API_KEY Cloudflare Secret missing.");
+    return unique;
+}
+
+// Stable distribution across the configured keys. A retry for the same file
+// starts from the same key; fallbacks move to the next key in the list.
+function startingKeyIndex(fileId, count) {
+    let hash = 2166136261;
+    for (let i = 0; i < fileId.length; i++) {
+        hash = Math.imul(hash ^ fileId.charCodeAt(i), 16777619) >>> 0;
+    }
+    return hash % count;
+}
+
+// Only a DEFINITE provider rejection can trigger a different key.
+// Unknown responses/timeouts may mean that DriveTot accepted the upload;
+// retrying with another key can accidentally create a second upload.
 function durableDrivetotResult(response, data, parsed) {
     const status = response.status;
     const objects = [data, data?.data, data?.result].filter(x => x && typeof x === "object");
@@ -36,148 +81,90 @@ function durableDrivetotResult(response, data, parsed) {
     if (response.ok && /^[A-Za-z0-9_-]{4,200}$/.test(String(data?.share_id || ""))) {
         return {share_id: String(data.share_id)};
     }
-    const errors = objects.flatMap(x => [x.error, x.error?.code, x.error?.reason,
-        x.error?.message, x.code, x.reason, x.message]).filter(x => typeof x === "string");
+    const errors = [typeof data === "string" ? data : null,
+        ...objects.flatMap(x => [x.error, x.error?.code, x.error?.reason,
+            x.error?.message, x.code, x.reason, x.message])]
+        .filter(x => typeof x === "string");
     const explicitlyRejected = parsed && objects.some(x => x.success === false ||
         /^(error|failed|failure|rejected)$/i.test(String(x.status || "")) ||
         (typeof x.error === "string" && x.error.trim().length > 0) ||
         (x.error && typeof x.error === "object"));
     const errorText = errors.join(" ");
-    const rate = /RATE_LIMIT_EXCEEDED|rate[ _-]*limit[ _-]*exceeded|too many requests/i.test(errorText);
+    const rate = /RATE_LIMIT_EXCEEDED|rate[ _-]*limit|too many requests|throttl/i.test(errorText);
     const quota = /quota/i.test(errorText);
-    const retryKind = !hasAcceptance && explicitlyRejected && (status === 200 || status === 403 || status === 429) && (rate || quota)
-        ? (quota ? "quota" : "rate_limit") : null;
-    return {failureKind: retryKind || "uncertain", httpStatus: status};
+    const auth = /(?:invalid|expired|revoked|disabled|missing|unauthoriz\w*|bad)[ _-]*(?:api[ _-]*)?(?:key|token)|(?:api[ _-]*)?key[ _-]*(?:invalid|expired|disabled|revoked)|authentication failed/i.test(errorText);
+    let failureKind = "uncertain";
+    const definiteRejection = explicitlyRejected || status === 401 || status === 429 ||
+        (status === 403 && !parsed && (rate || quota || auth));
+    if (!hasAcceptance && definiteRejection) {
+        if ((status === 401 || status === 403 || status === 429 || status === 200) && (rate || status === 429)) {
+            failureKind = "rate_limit";
+        } else if ((status === 200 || status === 403 || status === 429) && quota) {
+            failureKind = "quota";
+        } else if ((status === 401 || status === 403 || status === 200) && (auth || status === 401)) {
+            failureKind = "auth";
+        }
+    }
+    return {failureKind, httpStatus: status};
 }
 
 export async function uploadToDrivetot(fileId, env, options = {}) {
-    const apiKey = env.DRIVETOT_API_KEY;
+    if (!fileId) throw new Error("Drivetot upload ke liye Google Drive File ID missing hai.");
+    const keys = drivetotApiKeys(env);
+    const start = startingKeyIndex(String(fileId), keys.length);
+    // With multiple keys, do a single bounded pass to avoid hammering the API.
+    // With the original single key, preserve the old 4-attempt quota retry.
+    const cycles = options.singleAttempt || keys.length > 1 ? 1 : 4;
+    let lastResult = {failureKind: "uncertain", httpStatus: null};
 
-    if (!apiKey) {
-        throw new Error(
-            "DRIVETOT_API_KEY Cloudflare Secret me nahi mila."
-        );
-    }
-
-    if (!fileId) {
-        throw new Error(
-            "Drivetot upload ke liye Google Drive File ID missing hai."
-        );
-    }
-
-    const maxRetries = options.singleAttempt ? 1 : 4;
-
-    for (
-        let attempt = 1;
-        attempt <= maxRetries;
-        attempt++
-    ) {
-        try {
-            const targetUrl =
-                `https://drivetot.website/v4/api/file/add/${encodeURIComponent(fileId)}?key=${encodeURIComponent(apiKey)}`;
-
-            const response = await fetch(
-                targetUrl,
-                {
+    for (let cycle = 0; cycle < cycles; cycle++) {
+        for (let offset = 0; offset < keys.length; offset++) {
+            const keyIndex = (start + offset) % keys.length;
+            const apiKey = keys[keyIndex];
+            try {
+                const targetUrl =
+                    `https://drivetot.website/v4/api/file/add/${encodeURIComponent(fileId)}?key=${encodeURIComponent(apiKey)}`;
+                const response = await fetch(targetUrl, {
                     method: "GET",
                     ...(options.signal ? {signal: options.signal} : {}),
-                    headers: {
-                        "User-Agent":
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+                    headers: {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+                });
+                options.onResponse?.(response);
+                const responseText = await response.text();
+                let data, parsed = true;
+                try { data = JSON.parse(responseText); }
+                catch { parsed = false; data = {error: responseText}; }
+                const result = durableDrivetotResult(response, data, parsed);
+                if (result.share_id) {
+                    console.info(`[DRIVETOT] Upload accepted with key slot ${keyIndex + 1}/${keys.length}`);
+                    return options.singleAttempt ? result : data;
+                }
+                lastResult = result;
+
+                if (["quota", "rate_limit", "auth"].includes(result.failureKind)) {
+                    // A rejected submission is safe to re-send with an alternate key.
+                    if (offset + 1 < keys.length) {
+                        console.warn(`[DRIVETOT] Key slot ${keyIndex + 1}/${keys.length} rejected (${result.failureKind}); trying next slot.`);
+                        continue;
                     }
+                    break;
                 }
-            );
-
-            options.onResponse?.(response);
-            const responseText =
-                await response.text();
-
-            let data;
-            let parsed = true;
-
-            try {
-                data = JSON.parse(responseText);
-            } catch (e) {
-                parsed = false;
-                data = {
-                    error: responseText
-                };
+                // HTTP 5xx, malformed response, processing/pending, or missing
+                // share_id without explicit rejection: do not submit again.
+                console.warn(`[DRIVETOT] Uncertain response from key slot ${keyIndex + 1}; no automatic re-upload.`);
+                return result;
+            } catch {
+                // A timeout/network error cannot prove the upload was rejected.
+                return {failureKind: "uncertain", httpStatus: null};
             }
-
-            if (options.singleAttempt) return durableDrivetotResult(response, data, parsed);
-
-            const dataString =
-                JSON.stringify(data);
-
-            // --------------------------------------
-            // SUCCESS
-            // --------------------------------------
-
-            if (data && data.share_id) {
-                return data;
-            }
-
-            // --------------------------------------
-            // QUOTA / RATE LIMIT
-            // --------------------------------------
-
-            if (
-                dataString.includes(
-                    "RATE_LIMIT_EXCEEDED"
-                ) ||
-                dataString
-                    .toLowerCase()
-                    .includes("quota")
-            ) {
-                console.log(
-                    `Attempt ${attempt}: Quota limit hit. Waiting 7s for retry...`
-                );
-
-                if (attempt === maxRetries) {
-                    throw new Error(
-                        "Google Drive Quota Limit reached. Drivetot SAs are busy."
-                    );
-                }
-
-                await sleep(7000);
-                continue;
-            }
-
-            // --------------------------------------
-            // OTHER FAILURE
-            // --------------------------------------
-
-            if (attempt === maxRetries) {
-                return data;
-            }
-
-            console.log(
-                `Attempt ${attempt}: Drivetot did not return share_id. Retrying in 5s...`
-            );
-
-            await sleep(5000);
-
-        } catch (e) {
-            if (options.singleAttempt) return {failureKind: "uncertain", httpStatus: null};
-
-            console.log(
-                `Drivetot attempt ${attempt} failed:`,
-                e.message
-            );
-
-            if (attempt === maxRetries) {
-                return {
-                    error: e.message
-                };
-            }
-
-            await sleep(5000);
+        }
+        if (cycle + 1 < cycles && ["quota", "rate_limit"].includes(lastResult.failureKind)) {
+            await sleep(lastResult.failureKind === "quota" ? 7000 : 5000);
+        } else {
+            break;
         }
     }
-
-    return {
-        error: "Drivetot upload failed."
-    };
+    return lastResult;
 }
 
 

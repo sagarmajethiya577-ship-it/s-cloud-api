@@ -188,7 +188,10 @@ export async function executeScloudMirrorJob(fileId, provider, env, uploadPolicy
         shareId = new URL(record.drivetot_url).pathname.split("/").filter(Boolean)[0];
       } else {
         const driveId = parseJobDriveId(record.drive_url);
-        if (!env.DRIVETOT_API_KEY) throw new Error("DRIVETOT_API_KEY missing");
+        if (!env.DRIVETOT_API_KEY && !env.DRIVETOT_API_KEYS &&
+            !Object.keys(env).some(k => /^DRIVETOT_API_KEY_[1-9][0-9]*$/.test(k) && env[k])) {
+          throw new Error("No DRIVETOT_API_KEY / numbered key secret configured");
+        }
         beginOutbound();
         const result = await uploadToDrivetot(driveId, env, {singleAttempt:true,...requestOptions()});
         responseReceived();
