@@ -2079,7 +2079,7 @@ async function prepareFastLinks(shortId, env) {
             // process from /d/:id; that would duplicate submissions.
             const canonicalId = String(record.short_id || shortId);
             if (await hasCronMirrorJobs(canonicalId, env)) {
-                await healScloudMirrorJobs(canonicalId, env, getMirrorUploadPolicy, syncDownloadMetadata);
+                await healScloudMirrorJobs(canonicalId, env, getMirrorUploadPolicy, syncDownloadMetadata, record);
                 return;
             }
 
@@ -2658,7 +2658,8 @@ export default {
             }
             try {
                 if (url.pathname === "/__scloud_jobs/reconcile") {
-                    const stats = await reconcileScloudJobs(env, getMirrorUploadPolicy);
+                    const body = await request.json();
+                    const stats = await reconcileScloudJobs(env, getMirrorUploadPolicy, {maintenance: body?.maintenance === true});
                     return jsonResponse({ status: "success", ...stats });
                 }
                 if (url.pathname === "/__scloud_jobs/run") {
@@ -3137,6 +3138,19 @@ export default {
                             VALUES (?, ?, ?) ON CONFLICT(user_id,provider) DO UPDATE SET
                             show_on_download=excluded.show_on_download, updated_at=CURRENT_TIMESTAMP`)
                             .bind(mirrorUser.id, provider.id, body.visible ? 1 : 0).run();
+                    }
+                    if (body.visible && ['gofile','pixeldrain','toxcloud'].includes(provider.id) &&
+                        String(env.SCLOUD_JOBS_ENABLED||'false').toLowerCase()==='true') {
+                        try {
+                            await ensureScloudJobTables(env);
+                            const jobProvider=provider.id==='toxcloud'?'toxcloud':'pdlink';
+                            const policy=await getMirrorUploadPolicy(mirrorUser.id,env);
+                            if (policy[jobProvider]) await env.DB.prepare(`UPDATE scloud_mirror_jobs
+                                SET state='queued',available_at=?,updated_at=CURRENT_TIMESTAMP
+                                WHERE provider=? AND state='paused' AND file_id IN
+                                (SELECT short_id FROM files WHERE user_id=? AND status='active')`)
+                                .bind(Date.now(),jobProvider,mirrorUser.id).run();
+                        } catch(error) { console.warn('[SCLOUD JOBS] Wake on visibility change failed; hourly fallback will retry'); }
                     }
                     return mirrorSiteReply({status:'success',provider:provider.id,visible:body.visible});
                 }
@@ -5815,14 +5829,10 @@ export default {
                 }
 
 
-                // ==========================================
-                // LIFETIME REVENUE
-                // ==========================================
-
-                const lifetimeEarnings =
-                    await env.DB
-                        .prepare(
-                            `SELECT
+                // V5: one D1 round trip; preserve the original date filters and response shape.
+                const dashboardDbStart = Date.now();
+                const dashboardBatch = await env.DB.batch([
+                    env.DB.prepare(`SELECT
                                 COALESCE(
                                     SUM(
                                         CASE
@@ -5834,76 +5844,13 @@ export default {
                                     0
                                 ) AS total
                              FROM earnings e
-                             WHERE e.user_id = ?`
-                        )
-                        .bind(
-                            currentUser.id
-                        )
-                        .first();
-
-
-                const paidWithdrawals =
-                    await env.DB
-                        .prepare(
-                            `SELECT
-                                COALESCE(
-                                    SUM(amount),
-                                    0
-                                ) AS total
-                             FROM withdrawals w
-                             WHERE w.user_id = ?
-                             AND w.status = 'completed'`
-                        )
-                        .bind(
-                            currentUser.id
-                        )
-                        .first();
-
-
-                const approvedWithdrawals =
-                    await env.DB
-                        .prepare(
-                            `SELECT
-                                COALESCE(
-                                    SUM(amount),
-                                    0
-                                ) AS total
-                             FROM withdrawals w
-                             WHERE w.user_id = ?
-                             AND w.status = 'approved'`
-                        )
-                        .bind(
-                            currentUser.id
-                        )
-                        .first();
-
-
-                const pendingWithdrawals =
-                    await env.DB
-                        .prepare(
-                            `SELECT
-                                COALESCE(
-                                    SUM(amount),
-                                    0
-                                ) AS total
-                             FROM withdrawals w
-                             WHERE w.user_id = ?
-                             AND w.status = 'pending'`
-                        )
-                        .bind(
-                            currentUser.id
-                        )
-                        .first();
-
-
-                // ==========================================
-                // DAILY UPLOADS
-                // ==========================================
-
-                const dailyUploads =
-                    await env.DB
-                        .prepare(
-                            `SELECT
+                             WHERE e.user_id = ?`).bind(currentUser.id),
+                    env.DB.prepare(`SELECT
+                        COALESCE(SUM(CASE WHEN status='completed' THEN amount END),0) AS paid,
+                        COALESCE(SUM(CASE WHEN status='approved' THEN amount END),0) AS approved,
+                        COALESCE(SUM(CASE WHEN status='pending' THEN amount END),0) AS pending
+                    FROM withdrawals WHERE user_id=? AND status IN ('completed','approved','pending')`).bind(currentUser.id),
+                    env.DB.prepare(`SELECT
                                 COUNT(*) AS total
                              FROM files
                              WHERE user_id = ?
@@ -5911,23 +5858,8 @@ export default {
                              AND date(
                                  created_at,
                                  '+05:30'
-                             ) = ?`
-                        )
-                        .bind(
-                            currentUser.id,
-                            requestedDate
-                        )
-                        .first();
-
-
-                // ==========================================
-                // DAILY VIEWS
-                // ==========================================
-
-                const dailyViews =
-                    await env.DB
-                        .prepare(
-                            `SELECT
+                             ) = ?`).bind(currentUser.id, requestedDate),
+                    env.DB.prepare(`SELECT
                                 COUNT(*) AS total
                              FROM views_log vl
                              INNER JOIN files f
@@ -5937,23 +5869,8 @@ export default {
                              AND date(
                                  vl.viewed_at,
                                  '+05:30'
-                             ) = ?`
-                        )
-                        .bind(
-                            currentUser.id,
-                            requestedDate
-                        )
-                        .first();
-
-
-                // ==========================================
-                // DAILY EARNINGS
-                // ==========================================
-
-                const dailyEarnings =
-                    await env.DB
-                        .prepare(
-                            `SELECT
+                             ) = ?`).bind(currentUser.id, requestedDate),
+                    env.DB.prepare(`SELECT
                                 COALESCE(
                                     SUM(
                                         CASE
@@ -5969,23 +5886,8 @@ export default {
                              AND date(
                                  e.created_at,
                                  '+05:30'
-                             ) = ?`
-                        )
-                        .bind(
-                            currentUser.id,
-                            requestedDate
-                        )
-                        .first();
-
-
-                // ==========================================
-                // MONTHLY UPLOADS
-                // ==========================================
-
-                const monthlyUploads =
-                    await env.DB
-                        .prepare(
-                            `SELECT
+                             ) = ?`).bind(currentUser.id, requestedDate),
+                    env.DB.prepare(`SELECT
                                 COUNT(*) AS total
                              FROM files
                              WHERE user_id = ?
@@ -5994,23 +5896,8 @@ export default {
                                  '%Y-%m',
                                  created_at,
                                  '+05:30'
-                             ) = ?`
-                        )
-                        .bind(
-                            currentUser.id,
-                            requestedMonth
-                        )
-                        .first();
-
-
-                // ==========================================
-                // MONTHLY VIEWS
-                // ==========================================
-
-                const monthlyViews =
-                    await env.DB
-                        .prepare(
-                            `SELECT
+                             ) = ?`).bind(currentUser.id, requestedMonth),
+                    env.DB.prepare(`SELECT
                                 COUNT(*) AS total
                              FROM views_log vl
                              INNER JOIN files f
@@ -6021,23 +5908,8 @@ export default {
                                  '%Y-%m',
                                  vl.viewed_at,
                                  '+05:30'
-                             ) = ?`
-                        )
-                        .bind(
-                            currentUser.id,
-                            requestedMonth
-                        )
-                        .first();
-
-
-                // ==========================================
-                // MONTHLY EARNINGS
-                // ==========================================
-
-                const monthlyEarnings =
-                    await env.DB
-                        .prepare(
-                            `SELECT
+                             ) = ?`).bind(currentUser.id, requestedMonth),
+                    env.DB.prepare(`SELECT
                                 COALESCE(
                                     SUM(
                                         CASE
@@ -6054,23 +5926,8 @@ export default {
                                  '%Y-%m',
                                  e.created_at,
                                  '+05:30'
-                             ) = ?`
-                        )
-                        .bind(
-                            currentUser.id,
-                            requestedMonth
-                        )
-                        .first();
-
-
-                // ==========================================
-                // LAST 7 DAYS CHART
-                // ==========================================
-
-                const chartResult =
-                    await env.DB
-                        .prepare(
-                            `SELECT
+                             ) = ?`).bind(currentUser.id, requestedMonth),
+                    env.DB.prepare(`SELECT
                                 date(
                                     vl.viewed_at,
                                     '+05:30'
@@ -6088,15 +5945,59 @@ export default {
                                  date(?, '-6 days')
                                  AND ?
                              GROUP BY day
-                             ORDER BY day ASC`
-                        )
-                        .bind(
-                            currentUser.id,
-                            requestedDate,
-                            requestedDate
-                        )
-                        .all();
-
+                             ORDER BY day ASC`).bind(currentUser.id, requestedDate, requestedDate),
+                    env.DB.prepare(`SELECT
+                                f.id,
+                                f.short_id,
+                                f.file_name,
+                                f.views,
+                                f.created_at,
+                                COALESCE(
+                                    SUM(
+                                        CASE
+                                            WHEN e.status = 'credited'
+                                            THEN e.amount
+                                            ELSE 0
+                                        END
+                                    ),
+                                    0
+                                ) AS earnings
+                             FROM files f
+                             LEFT JOIN earnings e
+                                ON e.file_id = f.id
+                             WHERE f.user_id = ?
+                             AND f.status != 'deleted'
+                             GROUP BY
+                                f.id,
+                                f.short_id,
+                                f.file_name,
+                                f.views,
+                                f.created_at
+                             ORDER BY
+                                f.created_at DESC
+                             LIMIT 5`).bind(currentUser.id),
+                ]);
+                if (dashboardBatch.length !== 10 || dashboardBatch.some(r => !r || r.success === false)) {
+                    throw new Error("Dashboard database batch failed");
+                }
+                const lifetimeEarnings = dashboardBatch[0].results?.[0] || null;
+                const withdrawalTotals = dashboardBatch[1].results?.[0] || null;
+                const dailyUploads = dashboardBatch[2].results?.[0] || null;
+                const dailyViews = dashboardBatch[3].results?.[0] || null;
+                const dailyEarnings = dashboardBatch[4].results?.[0] || null;
+                const monthlyUploads = dashboardBatch[5].results?.[0] || null;
+                const monthlyViews = dashboardBatch[6].results?.[0] || null;
+                const monthlyEarnings = dashboardBatch[7].results?.[0] || null;
+                const chartResult = dashboardBatch[8];
+                const recentFiles = dashboardBatch[9];
+                const paidWithdrawals = {total: withdrawalTotals?.paid};
+                const approvedWithdrawals = {total: withdrawalTotals?.approved};
+                const pendingWithdrawals = {total: withdrawalTotals?.pending};
+                console.log("[SCLOUD PERF] dashboard", {
+                    db_ms: Date.now()-dashboardDbStart,
+                    statements: dashboardBatch.length,
+                    rows_read: dashboardBatch.reduce((n,r)=>n+Number(r.meta?.rows_read||0),0)
+                });
 
                 const chartMap =
                     new Map();
@@ -6149,50 +6050,6 @@ export default {
                             ) || 0
                     });
                 }
-
-
-                // ==========================================
-                // RECENT FILES
-                // ==========================================
-
-                const recentFiles =
-                    await env.DB
-                        .prepare(
-                            `SELECT
-                                f.id,
-                                f.short_id,
-                                f.file_name,
-                                f.views,
-                                f.created_at,
-                                COALESCE(
-                                    SUM(
-                                        CASE
-                                            WHEN e.status = 'credited'
-                                            THEN e.amount
-                                            ELSE 0
-                                        END
-                                    ),
-                                    0
-                                ) AS earnings
-                             FROM files f
-                             LEFT JOIN earnings e
-                                ON e.file_id = f.id
-                             WHERE f.user_id = ?
-                             AND f.status != 'deleted'
-                             GROUP BY
-                                f.id,
-                                f.short_id,
-                                f.file_name,
-                                f.views,
-                                f.created_at
-                             ORDER BY
-                                f.created_at DESC
-                             LIMIT 5`
-                        )
-                        .bind(
-                            currentUser.id
-                        )
-                        .all();
 
 
                 // ==========================================

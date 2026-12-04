@@ -118,12 +118,16 @@ async function chooseDriveAccount(env, sourceFileId, requiredAccountNumber = nul
 
     // A failed OAuth token refresh cannot have copied a file, so safely try
     // another configured account. DO NOT retry after starting files.copy.
+    let refreshed = 0;
+    const sourceFailures = new Set();
+    let sourceAccessible = false;
     for (let offset = 0; offset < accounts.length; offset++) {
         const account = accounts[(start + offset) % accounts.length];
         try {
             const token = await getAccessToken(
                 account.clientId, account.clientSecret, account.refreshToken
             );
+            refreshed++;
             // Before copying, verify THIS account can read the source.
             // Trying another account after this check is safe; no copy exists yet.
             const sourceCheck = await fetch(
@@ -131,9 +135,11 @@ async function chooseDriveAccount(env, sourceFileId, requiredAccountNumber = nul
                 { headers: { "Authorization": `Bearer ${token}` } }
             );
             if (!sourceCheck.ok) {
+                sourceFailures.add(sourceCheck.status);
                 console.warn(`[DRIVE POOL] Account ${account.number} cannot access source (HTTP ${sourceCheck.status})`);
                 continue;
             }
+            sourceAccessible = true;
             if (metadataOnly) {
                 const metadata = await sourceCheck.json();
                 if (metadata?.id !== sourceFileId || !metadata?.name) continue;
@@ -163,7 +169,11 @@ async function chooseDriveAccount(env, sourceFileId, requiredAccountNumber = nul
                 error?.message || "token failed");
         }
     }
-    throw new Error("All configured Drive accounts failed OAuth token refresh");
+    if (!refreshed) throw new Error("All configured Drive accounts failed OAuth token refresh");
+    if (!sourceAccessible && sourceFailures.size) {
+        throw new Error(`No configured Drive account could access source (HTTP ${[...sourceFailures].sort().join(', ')})`);
+    }
+    throw new Error("No configured Drive account passed source metadata or destination checks");
 }
 
 function formatFileSize(bytes) {

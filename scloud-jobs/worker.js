@@ -17,12 +17,13 @@ async function postMain(env, pathname, payload = {}) {
     return result.json();
 }
 
-async function tick(env) {
+async function tick(env, scheduledTime) {
     if (!env.MAIN || !env.DB ||
         typeof env.JOB_WORKER_SECRET !== "string" || env.JOB_WORKER_SECRET.length < 32) {
         throw new Error("Jobs Worker is missing MAIN, DB or JOB_WORKER_SECRET bindings");
     }
-    await postMain(env, "/reconcile");
+    const maintenance = new Date(scheduledTime || Date.now()).getUTCMinutes() === 0;
+    await postMain(env, "/reconcile", {maintenance});
 
     // Bounded waves: prioritize fresh submissions, reserve a separate extraction lane.
     // A row must still be atomically claimed in Main before an external request.
@@ -52,7 +53,7 @@ async function tick(env) {
 
 export default {
     async scheduled(event, env, ctx) {
-        ctx.waitUntil(tick(env));
+        ctx.waitUntil(tick(env,event.scheduledTime));
     },
     async fetch() {
         // No public invocation of the jobs engine.
