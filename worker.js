@@ -18,6 +18,7 @@ import {
     getPDLinkMirrorLinks
 } from "./pdlink.js";
 import { uploadToToxCloud } from "./toxcloud.js";
+import { renderDashboardHtml, dashboardHtmlResponse } from "./dashboard-render.js";
 
 
 // ==================================================
@@ -2500,6 +2501,448 @@ async function prepareFastLinks(shortId, env) {
     fastLinkJobs.set(shortId, job);
 
     return job;
+}
+
+async function dashboardResponse(env, currentUser, url, corsHeaders) {
+    try {
+
+        const now = new Date();
+
+        const indiaDate =
+            new Intl.DateTimeFormat(
+                "en-CA",
+                {
+                    timeZone:
+                        "Asia/Kolkata",
+                    year:
+                        "numeric",
+                    month:
+                        "2-digit",
+                    day:
+                        "2-digit"
+                }
+            ).format(now);
+
+        const requestedDate =
+            url.searchParams.get("date") ||
+            indiaDate;
+
+        const requestedMonth =
+            url.searchParams.get("month") ||
+            requestedDate.slice(0, 7);
+
+        if (
+            !/^\d{4}-\d{2}-\d{2}$/.test(
+                requestedDate
+            )
+        ) {
+            return new Response(
+                JSON.stringify({
+                    status:
+                        "error",
+                    message:
+                        "Invalid date"
+                }),
+                {
+                    status: 400,
+                    headers: {
+                        ...corsHeaders,
+                        ...jsonHeaders()
+                    }
+                }
+            );
+        }
+
+        if (
+            !/^\d{4}-\d{2}$/.test(
+                requestedMonth
+            )
+        ) {
+            return new Response(
+                JSON.stringify({
+                    status:
+                        "error",
+                    message:
+                        "Invalid month"
+                }),
+                {
+                    status: 400,
+                    headers: {
+                        ...corsHeaders,
+                        ...jsonHeaders()
+                    }
+                }
+            );
+        }
+
+
+        // V5: one D1 round trip; preserve the original date filters and response shape.
+        const dashboardDbStart = Date.now();
+        const dashboardBatch = await env.DB.batch([
+            env.DB.prepare(`SELECT
+                        COALESCE(
+                            SUM(
+                                CASE
+                                    WHEN e.status = 'credited'
+                                    THEN amount
+                                    ELSE 0
+                                END
+                            ),
+                            0
+                        ) AS total
+                     FROM earnings e
+                     WHERE e.user_id = ?`).bind(currentUser.id),
+            env.DB.prepare(`SELECT
+                COALESCE(SUM(CASE WHEN status='completed' THEN amount END),0) AS paid,
+                COALESCE(SUM(CASE WHEN status='approved' THEN amount END),0) AS approved,
+                COALESCE(SUM(CASE WHEN status='pending' THEN amount END),0) AS pending
+            FROM withdrawals WHERE user_id=? AND status IN ('completed','approved','pending')`).bind(currentUser.id),
+            env.DB.prepare(`SELECT
+                        COUNT(*) AS total
+                     FROM files
+                     WHERE user_id = ?
+                     AND status != 'deleted'
+                     AND date(
+                         created_at,
+                         '+05:30'
+                     ) = ?`).bind(currentUser.id, requestedDate),
+            env.DB.prepare(`SELECT
+                        COUNT(*) AS total
+                     FROM views_log vl
+                     INNER JOIN files f
+                        ON f.id = vl.file_id
+                     WHERE f.user_id = ?
+                     AND f.status != 'deleted'
+                     AND date(
+                         vl.viewed_at,
+                         '+05:30'
+                     ) = ?`).bind(currentUser.id, requestedDate),
+            env.DB.prepare(`SELECT
+                        COALESCE(
+                            SUM(
+                                CASE
+                                    WHEN e.status = 'credited'
+                                    THEN amount
+                                    ELSE 0
+                                END
+                            ),
+                            0
+                        ) AS total
+                     FROM earnings e
+                     WHERE e.user_id = ?
+                     AND date(
+                         e.created_at,
+                         '+05:30'
+                     ) = ?`).bind(currentUser.id, requestedDate),
+            env.DB.prepare(`SELECT
+                        COUNT(*) AS total
+                     FROM files
+                     WHERE user_id = ?
+                     AND status != 'deleted'
+                     AND strftime(
+                         '%Y-%m',
+                         created_at,
+                         '+05:30'
+                     ) = ?`).bind(currentUser.id, requestedMonth),
+            env.DB.prepare(`SELECT
+                        COUNT(*) AS total
+                     FROM views_log vl
+                     INNER JOIN files f
+                        ON f.id = vl.file_id
+                     WHERE f.user_id = ?
+                     AND f.status != 'deleted'
+                     AND strftime(
+                         '%Y-%m',
+                         vl.viewed_at,
+                         '+05:30'
+                     ) = ?`).bind(currentUser.id, requestedMonth),
+            env.DB.prepare(`SELECT
+                        COALESCE(
+                            SUM(
+                                CASE
+                                    WHEN e.status = 'credited'
+                                    THEN e.amount
+                                    ELSE 0
+                                END
+                            ),
+                            0
+                        ) AS total
+                     FROM earnings e
+                     WHERE e.user_id = ?
+                     AND strftime(
+                         '%Y-%m',
+                         e.created_at,
+                         '+05:30'
+                     ) = ?`).bind(currentUser.id, requestedMonth),
+            env.DB.prepare(`SELECT
+                        date(
+                            vl.viewed_at,
+                            '+05:30'
+                        ) AS day,
+                        COUNT(*) AS views
+                     FROM views_log vl
+                     INNER JOIN files f
+                        ON f.id = vl.file_id
+                     WHERE f.user_id = ?
+                     AND f.status != 'deleted'
+                     AND date(
+                         vl.viewed_at,
+                         '+05:30'
+                     ) BETWEEN
+                         date(?, '-6 days')
+                         AND ?
+                     GROUP BY day
+                     ORDER BY day ASC`).bind(currentUser.id, requestedDate, requestedDate),
+            env.DB.prepare(`SELECT
+                        f.id,
+                        f.short_id,
+                        f.file_name,
+                        f.views,
+                        f.created_at,
+                        COALESCE(
+                            SUM(
+                                CASE
+                                    WHEN e.status = 'credited'
+                                    THEN e.amount
+                                    ELSE 0
+                                END
+                            ),
+                            0
+                        ) AS earnings
+                     FROM files f
+                     LEFT JOIN earnings e
+                        ON e.file_id = f.id
+                     WHERE f.user_id = ?
+                     AND f.status != 'deleted'
+                     GROUP BY
+                        f.id,
+                        f.short_id,
+                        f.file_name,
+                        f.views,
+                        f.created_at
+                     ORDER BY
+                        f.created_at DESC
+                     LIMIT 5`).bind(currentUser.id),
+        ]);
+        if (dashboardBatch.length !== 10 || dashboardBatch.some(r => !r || r.success === false)) {
+            throw new Error("Dashboard database batch failed");
+        }
+        const lifetimeEarnings = dashboardBatch[0].results?.[0] || null;
+        const withdrawalTotals = dashboardBatch[1].results?.[0] || null;
+        const dailyUploads = dashboardBatch[2].results?.[0] || null;
+        const dailyViews = dashboardBatch[3].results?.[0] || null;
+        const dailyEarnings = dashboardBatch[4].results?.[0] || null;
+        const monthlyUploads = dashboardBatch[5].results?.[0] || null;
+        const monthlyViews = dashboardBatch[6].results?.[0] || null;
+        const monthlyEarnings = dashboardBatch[7].results?.[0] || null;
+        const chartResult = dashboardBatch[8];
+        const recentFiles = dashboardBatch[9];
+        const paidWithdrawals = {total: withdrawalTotals?.paid};
+        const approvedWithdrawals = {total: withdrawalTotals?.approved};
+        const pendingWithdrawals = {total: withdrawalTotals?.pending};
+        console.log("[SCLOUD PERF] dashboard", {
+            db_ms: Date.now()-dashboardDbStart,
+            statements: dashboardBatch.length,
+            rows_read: dashboardBatch.reduce((n,r)=>n+Number(r.meta?.rows_read||0),0)
+        });
+
+        const chartMap =
+            new Map();
+
+        for (
+            const row of
+            chartResult.results ||
+            []
+        ) {
+            chartMap.set(
+                row.day,
+                Number(
+                    row.views || 0
+                )
+            );
+        }
+
+
+        const chart = [];
+
+        for (
+            let i = 6;
+            i >= 0;
+            i--
+        ) {
+            const date =
+                new Date(
+                    `${requestedDate}T00:00:00Z`
+                );
+
+            date.setUTCDate(
+                date.getUTCDate() -
+                i
+            );
+
+            const day =
+                date
+                    .toISOString()
+                    .slice(
+                        0,
+                        10
+                    );
+
+            chart.push({
+                date:
+                    day,
+                views:
+                    chartMap.get(
+                        day
+                    ) || 0
+            });
+        }
+
+
+        // ==========================================
+        // MONTH OPTIONS
+        // ==========================================
+
+        const monthOptions = [];
+
+        const monthOptionsNow = new Date();
+        const dateParts = new Intl.DateTimeFormat("en-US", {
+            year: "numeric",
+            month: "2-digit",
+            timeZone: "Asia/Kolkata"
+        }).formatToParts(monthOptionsNow);
+
+        const baseYear = Number(dateParts.find(p => p.type === "year").value);
+        const baseMonth = Number(dateParts.find(p => p.type === "month").value) - 1;
+
+        for (let i = 0; i < 12; i++) {
+            const d = new Date(Date.UTC(baseYear, baseMonth - i, 1));
+            const value = d.toISOString().slice(0, 7);
+            const label = new Intl.DateTimeFormat("en-US", {
+                month: "short",
+                year: "numeric",
+                timeZone: "UTC"
+            }).format(d);
+
+            monthOptions.push({ value, label });
+        }
+
+
+        return new Response(
+            JSON.stringify({
+                status:
+                    "success",
+
+                revenue: {
+                    total:
+                        Number(
+                            lifetimeEarnings?.total ||
+                            0
+                        ),
+                    paid:
+                        Number(
+                            paidWithdrawals?.total ||
+                            0
+                        ),
+                    available:
+                        Number(
+                            currentUser.balance ||
+                            0
+                        ),
+                    approved:
+                        Number(
+                            approvedWithdrawals?.total ||
+                            0
+                        ),
+                    pending:
+                        Number(
+                            pendingWithdrawals?.total ||
+                            0
+                        )
+                },
+
+                daily: {
+                    date:
+                        requestedDate,
+                    uploadedFiles:
+                        Number(
+                            dailyUploads?.total ||
+                            0
+                        ),
+                    views:
+                        Number(
+                            dailyViews?.total ||
+                            0
+                        ),
+                    earnings:
+                        Number(
+                            dailyEarnings?.total ||
+                            0
+                        )
+                },
+
+                monthly: {
+                    month:
+                        requestedMonth,
+                    uploadedFiles:
+                        Number(
+                            monthlyUploads?.total ||
+                            0
+                        ),
+                    views:
+                        Number(
+                            monthlyViews?.total ||
+                            0
+                        ),
+                    earnings:
+                        Number(
+                            monthlyEarnings?.total ||
+                            0
+                        )
+                },
+
+                chart,
+
+                recentFiles:
+                    recentFiles.results ||
+                    [],
+
+                monthOptions
+            }),
+            {
+                status: 200,
+                headers: {
+                    ...corsHeaders,
+                    ...jsonHeaders()
+                }
+            }
+        );
+
+    } catch (
+        error
+    ) {
+
+        console.error(
+            "Dashboard API Error:",
+            error
+        );
+
+        return new Response(
+            JSON.stringify({
+                status:
+                    "error",
+                message:
+                    error.message
+            }),
+            {
+                status: 500,
+                headers: {
+                    ...corsHeaders,
+                    ...jsonHeaders()
+                }
+            }
+        );
+    }
 }
 
 export default {
@@ -5757,445 +6200,7 @@ export default {
             request.method ===
                 "GET"
         ) {
-            try {
-
-                const now = new Date();
-
-                const indiaDate =
-                    new Intl.DateTimeFormat(
-                        "en-CA",
-                        {
-                            timeZone:
-                                "Asia/Kolkata",
-                            year:
-                                "numeric",
-                            month:
-                                "2-digit",
-                            day:
-                                "2-digit"
-                        }
-                    ).format(now);
-
-                const requestedDate =
-                    url.searchParams.get("date") ||
-                    indiaDate;
-
-                const requestedMonth =
-                    url.searchParams.get("month") ||
-                    requestedDate.slice(0, 7);
-
-                if (
-                    !/^\d{4}-\d{2}-\d{2}$/.test(
-                        requestedDate
-                    )
-                ) {
-                    return new Response(
-                        JSON.stringify({
-                            status:
-                                "error",
-                            message:
-                                "Invalid date"
-                        }),
-                        {
-                            status: 400,
-                            headers: {
-                                ...corsHeaders,
-                                ...jsonHeaders()
-                            }
-                        }
-                    );
-                }
-
-                if (
-                    !/^\d{4}-\d{2}$/.test(
-                        requestedMonth
-                    )
-                ) {
-                    return new Response(
-                        JSON.stringify({
-                            status:
-                                "error",
-                            message:
-                                "Invalid month"
-                        }),
-                        {
-                            status: 400,
-                            headers: {
-                                ...corsHeaders,
-                                ...jsonHeaders()
-                            }
-                        }
-                    );
-                }
-
-
-                // V5: one D1 round trip; preserve the original date filters and response shape.
-                const dashboardDbStart = Date.now();
-                const dashboardBatch = await env.DB.batch([
-                    env.DB.prepare(`SELECT
-                                COALESCE(
-                                    SUM(
-                                        CASE
-                                            WHEN e.status = 'credited'
-                                            THEN amount
-                                            ELSE 0
-                                        END
-                                    ),
-                                    0
-                                ) AS total
-                             FROM earnings e
-                             WHERE e.user_id = ?`).bind(currentUser.id),
-                    env.DB.prepare(`SELECT
-                        COALESCE(SUM(CASE WHEN status='completed' THEN amount END),0) AS paid,
-                        COALESCE(SUM(CASE WHEN status='approved' THEN amount END),0) AS approved,
-                        COALESCE(SUM(CASE WHEN status='pending' THEN amount END),0) AS pending
-                    FROM withdrawals WHERE user_id=? AND status IN ('completed','approved','pending')`).bind(currentUser.id),
-                    env.DB.prepare(`SELECT
-                                COUNT(*) AS total
-                             FROM files
-                             WHERE user_id = ?
-                             AND status != 'deleted'
-                             AND date(
-                                 created_at,
-                                 '+05:30'
-                             ) = ?`).bind(currentUser.id, requestedDate),
-                    env.DB.prepare(`SELECT
-                                COUNT(*) AS total
-                             FROM views_log vl
-                             INNER JOIN files f
-                                ON f.id = vl.file_id
-                             WHERE f.user_id = ?
-                             AND f.status != 'deleted'
-                             AND date(
-                                 vl.viewed_at,
-                                 '+05:30'
-                             ) = ?`).bind(currentUser.id, requestedDate),
-                    env.DB.prepare(`SELECT
-                                COALESCE(
-                                    SUM(
-                                        CASE
-                                            WHEN e.status = 'credited'
-                                            THEN amount
-                                            ELSE 0
-                                        END
-                                    ),
-                                    0
-                                ) AS total
-                             FROM earnings e
-                             WHERE e.user_id = ?
-                             AND date(
-                                 e.created_at,
-                                 '+05:30'
-                             ) = ?`).bind(currentUser.id, requestedDate),
-                    env.DB.prepare(`SELECT
-                                COUNT(*) AS total
-                             FROM files
-                             WHERE user_id = ?
-                             AND status != 'deleted'
-                             AND strftime(
-                                 '%Y-%m',
-                                 created_at,
-                                 '+05:30'
-                             ) = ?`).bind(currentUser.id, requestedMonth),
-                    env.DB.prepare(`SELECT
-                                COUNT(*) AS total
-                             FROM views_log vl
-                             INNER JOIN files f
-                                ON f.id = vl.file_id
-                             WHERE f.user_id = ?
-                             AND f.status != 'deleted'
-                             AND strftime(
-                                 '%Y-%m',
-                                 vl.viewed_at,
-                                 '+05:30'
-                             ) = ?`).bind(currentUser.id, requestedMonth),
-                    env.DB.prepare(`SELECT
-                                COALESCE(
-                                    SUM(
-                                        CASE
-                                            WHEN e.status = 'credited'
-                                            THEN e.amount
-                                            ELSE 0
-                                        END
-                                    ),
-                                    0
-                                ) AS total
-                             FROM earnings e
-                             WHERE e.user_id = ?
-                             AND strftime(
-                                 '%Y-%m',
-                                 e.created_at,
-                                 '+05:30'
-                             ) = ?`).bind(currentUser.id, requestedMonth),
-                    env.DB.prepare(`SELECT
-                                date(
-                                    vl.viewed_at,
-                                    '+05:30'
-                                ) AS day,
-                                COUNT(*) AS views
-                             FROM views_log vl
-                             INNER JOIN files f
-                                ON f.id = vl.file_id
-                             WHERE f.user_id = ?
-                             AND f.status != 'deleted'
-                             AND date(
-                                 vl.viewed_at,
-                                 '+05:30'
-                             ) BETWEEN
-                                 date(?, '-6 days')
-                                 AND ?
-                             GROUP BY day
-                             ORDER BY day ASC`).bind(currentUser.id, requestedDate, requestedDate),
-                    env.DB.prepare(`SELECT
-                                f.id,
-                                f.short_id,
-                                f.file_name,
-                                f.views,
-                                f.created_at,
-                                COALESCE(
-                                    SUM(
-                                        CASE
-                                            WHEN e.status = 'credited'
-                                            THEN e.amount
-                                            ELSE 0
-                                        END
-                                    ),
-                                    0
-                                ) AS earnings
-                             FROM files f
-                             LEFT JOIN earnings e
-                                ON e.file_id = f.id
-                             WHERE f.user_id = ?
-                             AND f.status != 'deleted'
-                             GROUP BY
-                                f.id,
-                                f.short_id,
-                                f.file_name,
-                                f.views,
-                                f.created_at
-                             ORDER BY
-                                f.created_at DESC
-                             LIMIT 5`).bind(currentUser.id),
-                ]);
-                if (dashboardBatch.length !== 10 || dashboardBatch.some(r => !r || r.success === false)) {
-                    throw new Error("Dashboard database batch failed");
-                }
-                const lifetimeEarnings = dashboardBatch[0].results?.[0] || null;
-                const withdrawalTotals = dashboardBatch[1].results?.[0] || null;
-                const dailyUploads = dashboardBatch[2].results?.[0] || null;
-                const dailyViews = dashboardBatch[3].results?.[0] || null;
-                const dailyEarnings = dashboardBatch[4].results?.[0] || null;
-                const monthlyUploads = dashboardBatch[5].results?.[0] || null;
-                const monthlyViews = dashboardBatch[6].results?.[0] || null;
-                const monthlyEarnings = dashboardBatch[7].results?.[0] || null;
-                const chartResult = dashboardBatch[8];
-                const recentFiles = dashboardBatch[9];
-                const paidWithdrawals = {total: withdrawalTotals?.paid};
-                const approvedWithdrawals = {total: withdrawalTotals?.approved};
-                const pendingWithdrawals = {total: withdrawalTotals?.pending};
-                console.log("[SCLOUD PERF] dashboard", {
-                    db_ms: Date.now()-dashboardDbStart,
-                    statements: dashboardBatch.length,
-                    rows_read: dashboardBatch.reduce((n,r)=>n+Number(r.meta?.rows_read||0),0)
-                });
-
-                const chartMap =
-                    new Map();
-
-                for (
-                    const row of
-                    chartResult.results ||
-                    []
-                ) {
-                    chartMap.set(
-                        row.day,
-                        Number(
-                            row.views || 0
-                        )
-                    );
-                }
-
-
-                const chart = [];
-
-                for (
-                    let i = 6;
-                    i >= 0;
-                    i--
-                ) {
-                    const date =
-                        new Date(
-                            `${requestedDate}T00:00:00Z`
-                        );
-
-                    date.setUTCDate(
-                        date.getUTCDate() -
-                        i
-                    );
-
-                    const day =
-                        date
-                            .toISOString()
-                            .slice(
-                                0,
-                                10
-                            );
-
-                    chart.push({
-                        date:
-                            day,
-                        views:
-                            chartMap.get(
-                                day
-                            ) || 0
-                    });
-                }
-
-
-                // ==========================================
-                // MONTH OPTIONS
-                // ==========================================
-
-                const monthOptions = [];
-
-                const monthOptionsNow = new Date();
-                const dateParts = new Intl.DateTimeFormat("en-US", {
-                    year: "numeric",
-                    month: "2-digit",
-                    timeZone: "Asia/Kolkata"
-                }).formatToParts(monthOptionsNow);
-
-                const baseYear = Number(dateParts.find(p => p.type === "year").value);
-                const baseMonth = Number(dateParts.find(p => p.type === "month").value) - 1;
-
-                for (let i = 0; i < 12; i++) {
-                    const d = new Date(Date.UTC(baseYear, baseMonth - i, 1));
-                    const value = d.toISOString().slice(0, 7);
-                    const label = new Intl.DateTimeFormat("en-US", {
-                        month: "short",
-                        year: "numeric",
-                        timeZone: "UTC"
-                    }).format(d);
-
-                    monthOptions.push({ value, label });
-                }
-
-
-                return new Response(
-                    JSON.stringify({
-                        status:
-                            "success",
-
-                        revenue: {
-                            total:
-                                Number(
-                                    lifetimeEarnings?.total ||
-                                    0
-                                ),
-                            paid:
-                                Number(
-                                    paidWithdrawals?.total ||
-                                    0
-                                ),
-                            available:
-                                Number(
-                                    currentUser.balance ||
-                                    0
-                                ),
-                            approved:
-                                Number(
-                                    approvedWithdrawals?.total ||
-                                    0
-                                ),
-                            pending:
-                                Number(
-                                    pendingWithdrawals?.total ||
-                                    0
-                                )
-                        },
-
-                        daily: {
-                            date:
-                                requestedDate,
-                            uploadedFiles:
-                                Number(
-                                    dailyUploads?.total ||
-                                    0
-                                ),
-                            views:
-                                Number(
-                                    dailyViews?.total ||
-                                    0
-                                ),
-                            earnings:
-                                Number(
-                                    dailyEarnings?.total ||
-                                    0
-                                )
-                        },
-
-                        monthly: {
-                            month:
-                                requestedMonth,
-                            uploadedFiles:
-                                Number(
-                                    monthlyUploads?.total ||
-                                    0
-                                ),
-                            views:
-                                Number(
-                                    monthlyViews?.total ||
-                                    0
-                                ),
-                            earnings:
-                                Number(
-                                    monthlyEarnings?.total ||
-                                    0
-                                )
-                        },
-
-                        chart,
-
-                        recentFiles:
-                            recentFiles.results ||
-                            [],
-
-                        monthOptions
-                    }),
-                    {
-                        status: 200,
-                        headers: {
-                            ...corsHeaders,
-                            ...jsonHeaders()
-                        }
-                    }
-                );
-
-            } catch (
-                error
-            ) {
-
-                console.error(
-                    "Dashboard API Error:",
-                    error
-                );
-
-                return new Response(
-                    JSON.stringify({
-                        status:
-                            "error",
-                        message:
-                            error.message
-                    }),
-                    {
-                        status: 500,
-                        headers: {
-                            ...corsHeaders,
-                            ...jsonHeaders()
-                        }
-                    }
-                );
-            }
+            return dashboardResponse(env, currentUser, url, corsHeaders);
         }
 
 
@@ -9449,6 +9454,26 @@ export default {
 
             if (env.ASSETS && typeof env.ASSETS.fetch === "function") {
                 const targetPath = pageRoutes[url.pathname] || url.pathname;
+                if (targetPath === "/dashboard.html" && ["GET", "HEAD"].includes(request.method)) {
+                    // Fetch the unpersonalized template; never forward client cache validators.
+                    const template = await env.ASSETS.fetch(new Request(new URL(targetPath, request.url)));
+                    if (request.method === "HEAD") return dashboardHtmlResponse(template, null);
+                    const html = await template.text();
+                    if (!template.ok) return dashboardHtmlResponse(template, html);
+                    try {
+                        // Initial navigation uses the same India-date defaults as the existing UI.
+                        const initialUrl = new URL("/api/dashboard", request.url);
+                        const response = await dashboardResponse(env, pageUser, initialUrl, corsHeaders);
+                        if (response.ok) {
+                            const data = await response.json();
+                            return dashboardHtmlResponse(template, renderDashboardHtml(html, pageUser, data));
+                        }
+                    } catch (error) {
+                        console.error("Dashboard rendering failed:", error?.name || "Error");
+                    }
+                    // Keep the existing client API path available during transient failures.
+                    return dashboardHtmlResponse(template, html);
+                }
                 const pageRequest = new Request(
                     new URL(targetPath, request.url),
                     request
@@ -9503,7 +9528,7 @@ export default {
         // ==================================================
 
         return new Response(
-            "S-Cloud Dashboard Mega Engine is Live!",
+            "S-Cloud is online.",
             {
                 status: 200,
                 headers:

@@ -1503,6 +1503,7 @@
          JAVASCRIPT
     ========================================================== -->
 
+    <script id="dashboardInitialData" type="application/json">null</script>
     <script>
 
         /* =========================================================
@@ -1685,31 +1686,24 @@
            LOAD CURRENT USER
         ========================================================== */
 
-        async function loadUser() {
+        async function loadUser(initialUser) {
 
             try {
 
-                const response =
-                    await fetch('/api/me', {
+                let user = initialUser;
+                if (!user) {
+                    const response = await fetch('/api/me', {
                         method: 'GET',
-                        credentials: 'include'
+                        credentials: 'include',
+                        cache: 'no-store'
                     });
-
-                if (!response.ok) {
-
-                    window.location.href = '/';
-
-                    return;
+                    if (!response.ok) {
+                        window.location.href = '/';
+                        return;
+                    }
+                    const data = await response.json();
+                    user = data.userData || data.user || data;
                 }
-
-                const data =
-                    await response.json();
-
-                const user =
-                    data.userData ||
-                    data.user ||
-                    data;
-
 
                 if(user.support_read_only && !document.getElementById('v4SupportBanner')) {
                     const banner=document.createElement('div');banner.id='v4SupportBanner';banner.className='sticky top-0 z-[100] bg-[#0a0e17] border-b border-amber-500/50 p-3 flex flex-wrap gap-3 items-center justify-center text-sm text-amber-300';
@@ -1726,6 +1720,9 @@
                 const email =
                     user.email ||
                     '-';
+
+                const profileName = document.getElementById('profileName');
+                if (profileName) profileName.textContent = name;
 
                 const dropdownName =
                     document.getElementById('dropdownUserName');
@@ -1780,52 +1777,21 @@
 
 
         function formatDateLabel(dateString) {
-            if (!dateString) {
-                return '-';
-            }
-
-            const date = new Date(dateString);
-
-            if (Number.isNaN(date.getTime())) {
-                return dateString;
-            }
-
-            const now = new Date();
-
-            const today = new Date(
-                now.getFullYear(),
-                now.getMonth(),
-                now.getDate()
-            );
-
-            const target = new Date(
-                date.getFullYear(),
-                date.getMonth(),
-                date.getDate()
-            );
-
-            const diff = Math.round(
-                (today - target) / 86400000
-            );
-
-            if (diff === 0) {
-                return 'Today';
-            }
-
-            if (diff === 1) {
-                return 'Yesterday';
-            }
-
-            return date.toLocaleDateString(
-                'en-US',
-                {
-                    day: '2-digit',
-                    month: 'short',
-                    year: 'numeric'
-                }
-            );
+            if (!dateString) return '-';
+            const raw = String(dateString);
+            const date = new Date(/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(raw)
+                ? raw.replace(' ', 'T') + 'Z' : raw);
+            if (Number.isNaN(date.getTime())) return raw;
+            const dayFormat = new Intl.DateTimeFormat('en-CA', {
+                timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit'
+            });
+            const diff = (Date.parse(dayFormat.format(new Date())) - Date.parse(dayFormat.format(date))) / 86400000;
+            if (diff === 0) return 'Today';
+            if (diff === 1) return 'Yesterday';
+            return date.toLocaleDateString('en-US', {
+                timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric'
+            });
         }
-
 
         /* =========================================================
            SET CURRENT DATE
@@ -2249,7 +2215,7 @@
                     </td>
 
                     <td class="px-6 py-4 text-right text-gray-500 text-xs">
-                        ${formatDateLabel(createdAt)}
+                        ${escapeHtml(formatDateLabel(createdAt))}
                     </td>
                 `;
 
@@ -2622,18 +2588,20 @@
         document.addEventListener(
             'DOMContentLoaded',
             function() {
-                setCurrentDate();
-
+                let initial = null;
+                try {
+                    initial = JSON.parse(document.getElementById('dashboardInitialData')?.textContent || 'null');
+                } catch (_) { /* Use the API when no initial snapshot is available. */ }
+                document.getElementById('dashboardInitialData')?.remove();
                 initChart();
-
-                /*
-                 * Load user and dashboard simultaneously.
-                 * Previously these waited one after another.
-                 */
-                Promise.allSettled([
-                    loadUser(),
-                    loadDashboard()
-                ]);
+                lastDashboardRefreshAt = Date.now();
+                if (initial && initial.user && Array.isArray(initial.chart)) {
+                    loadUser(initial.user);
+                    updateChart(initial.chart);
+                } else {
+                    setCurrentDate();
+                    Promise.allSettled([loadUser(), loadDashboard()]);
+                }
             }
         );
 
@@ -2648,7 +2616,7 @@
              * Refresh when returning to a cached dashboard.
              */
             if (
-                Date.now() - lastDashboardRefreshAt > 2000
+                event.persisted
             ) {
                 lastDashboardRefreshAt = Date.now();
 
