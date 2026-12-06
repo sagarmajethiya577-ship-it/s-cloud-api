@@ -1489,6 +1489,7 @@
   </div>
 </div>
 
+    <script id="filesInitialData" type="application/json">null</script>
     <script>
         /* ============================================================
            S-CLOUD MANAGE FILES
@@ -1796,38 +1797,42 @@
            PROFILE / CURRENT USER
            ============================================================ */
 
-        async function loadUser() {
+        async function loadUser(initialUser = null) {
             try {
-                const response = await fetch("/api/me", {
-                    method: "GET",
-                    credentials: "include",
-                    headers: {
-                        "Accept": "application/json"
+                let user = initialUser;
+                if (!user) {
+                    const response = await fetch("/api/me", {
+                        method: "GET",
+                        credentials: "include",
+                        headers: {
+                            "Accept": "application/json"
+                        }
+                    });
+
+                    if (!response.ok) {
+                        window.location.href = "/";
+                        return null;
                     }
-                });
 
-                if (!response.ok) {
-                    window.location.href = "/";
-                    return null;
+                    const data = await response.json();
+
+                    if (
+                        !data ||
+                        data.status === "error" ||
+                        data.authenticated === false
+                    ) {
+                        window.location.href = "/";
+                        return null;
+                    }
+
+                    user =
+                        data.userData ||
+                        data.user ||
+                        data.data ||
+                        data;
+
+
                 }
-
-                const data = await response.json();
-
-                if (
-                    !data ||
-                    data.status === "error" ||
-                    data.authenticated === false
-                ) {
-                    window.location.href = "/";
-                    return null;
-                }
-
-                const user =
-                    data.userData ||
-                    data.user ||
-                    data.data ||
-                    data;
-
 
                 if(user.support_read_only && !document.getElementById('v4SupportBanner')) {
                     v4SupportReadOnly=true;v4UpdateSelection();
@@ -2655,7 +2660,7 @@
 
                         <button
                             type="button"
-                            onclick="copyFileLinkById('${safeId}', this)"
+                            data-file-id="${safeId}" onclick="copyFileLinkById(this.dataset.fileId, this)"
                             class="p-1.5 text-gray-400 hover:text-white hover:bg-gray-700 rounded transition shrink-0"
                             title="Copy Link"
                         >
@@ -2690,7 +2695,7 @@
                 : `
                     <button
                         type="button"
-                        onclick="openActionMenu('${safeId}', this, event)"
+                        data-file-id="${safeId}" onclick="openActionMenu(this.dataset.fileId, this, event)"
                         class="p-2 text-gray-400 hover:text-white hover:bg-gray-800 rounded-lg transition"
                         title="Options"
                     >
@@ -2898,7 +2903,7 @@
 
                             <button
                                 type="button"
-                                onclick="copyFileLinkById('${safeId}', this)"
+                                data-file-id="${safeId}" onclick="copyFileLinkById(this.dataset.fileId, this)"
                                 class="p-2 text-gray-400 hover:text-white hover:bg-gray-700 rounded-lg transition shrink-0"
                                 title="Copy Link"
                             >
@@ -2961,7 +2966,7 @@
                                         : `
                                             <button
                                                 type="button"
-                                                onclick="openActionMenu('${safeId}', this, event)"
+                                                data-file-id="${safeId}" onclick="openActionMenu(this.dataset.fileId, this, event)"
                                                 class="p-1.5 text-gray-400 hover:text-white hover:bg-gray-800 rounded-lg transition shrink-0"
                                                 title="Options"
                                             >
@@ -4190,6 +4195,21 @@
         document.addEventListener(
             "DOMContentLoaded",
             async function() {
+
+                const initialElement = $("filesInitialData");
+                let initial = null;
+                try { initial = JSON.parse(initialElement?.textContent || "null"); } catch {}
+                initialElement?.remove();
+                if (initial && initial.user && Array.isArray(initial.files)) {
+                    // The same authenticated server response supplies the full list for search and bulk actions.
+                    const user = await loadUser(initial.user);
+                    if (user) {
+                        allFiles = initial.files;
+                        currentPage = 1;
+                        applyFilters();
+                    }
+                    return;
+                }
 
                 // Start both reads together, but do not render files before user/support verification.
                 const initialRequest = fetch("/api/files", {

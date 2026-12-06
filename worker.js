@@ -19,6 +19,7 @@ import {
 } from "./pdlink.js";
 import { uploadToToxCloud } from "./toxcloud.js";
 import { renderDashboardHtml, dashboardHtmlResponse } from "./dashboard-render.js";
+import { renderFilesHtml } from "./files-render.js";
 
 
 // ==================================================
@@ -2501,6 +2502,39 @@ async function prepareFastLinks(shortId, env) {
     fastLinkJobs.set(shortId, job);
 
     return job;
+}
+
+async function filesForUser(env, userId) {
+    const {
+        results
+    } =
+        await env.DB
+            .prepare(
+                `SELECT
+                    f.*,
+                    COALESCE(
+                        SUM(
+                            CASE
+                                WHEN e.status = 'credited'
+                                THEN e.amount
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS earnings
+                 FROM files f
+                 LEFT JOIN earnings e
+                    ON e.file_id = f.id
+                 WHERE f.user_id = ?
+                   AND COALESCE(f.status, '') != 'deleted'
+                 GROUP BY f.id
+                 ORDER BY f.created_at DESC`
+            )
+            .bind(
+                userId
+            )
+            .all();
+    return results;
 }
 
 async function dashboardResponse(env, currentUser, url, corsHeaders) {
@@ -6216,35 +6250,7 @@ export default {
         ) {
             try {
 
-                const {
-                    results
-                } =
-                    await env.DB
-                        .prepare(
-                            `SELECT
-                                f.*,
-                                COALESCE(
-                                    SUM(
-                                        CASE
-                                            WHEN e.status = 'credited'
-                                            THEN e.amount
-                                            ELSE 0
-                                        END
-                                    ),
-                                    0
-                                ) AS earnings
-                             FROM files f
-                             LEFT JOIN earnings e
-                                ON e.file_id = f.id
-                             WHERE f.user_id = ?
-                               AND COALESCE(f.status, '') != 'deleted'
-                             GROUP BY f.id
-                             ORDER BY f.created_at DESC`
-                        )
-                        .bind(
-                            currentUser.id
-                        )
-                        .all();
+                const results = await filesForUser(env, currentUser.id);
 
 
                 return new Response(
@@ -9473,6 +9479,19 @@ export default {
                     }
                     // Keep the existing client API path available during transient failures.
                     return dashboardHtmlResponse(template, html);
+                }
+                if (targetPath === "/files.html" && ["GET", "HEAD"].includes(request.method)) {
+                    const template = await env.ASSETS.fetch(new Request(new URL(targetPath, request.url)));
+                    if (request.method === "HEAD") return dashboardHtmlResponse(template, null);
+                    const html = await template.text();
+                    if (!template.ok) return dashboardHtmlResponse(template, html);
+                    try {
+                        const files = await filesForUser(env, pageUser.id);
+                        return dashboardHtmlResponse(template, renderFilesHtml(html, pageUser, files, url.origin));
+                    } catch (error) {
+                        console.error("Files rendering failed:", error?.name || "Error");
+                        return dashboardHtmlResponse(template, html);
+                    }
                 }
                 const pageRequest = new Request(
                     new URL(targetPath, request.url),
