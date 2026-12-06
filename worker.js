@@ -21,6 +21,7 @@ import { uploadToToxCloud } from "./toxcloud.js";
 import { renderDashboardHtml, dashboardHtmlResponse } from "./dashboard-render.js";
 import { renderFilesHtml } from "./files-render.js";
 import { renderManageSitesHtml } from "./manage-sites-render.js";
+import { renderSettingsHtml } from "./settings-render.js";
 
 
 // ==================================================
@@ -9505,6 +9506,18 @@ export default {
                         return dashboardHtmlResponse(template, renderManageSitesHtml(html, pageUser, providers));
                     } catch (error) {
                         console.error("Manage Sites rendering failed:", error?.name || "Error");
+                        return dashboardHtmlResponse(template, html);
+                    }
+                }
+                if (targetPath === "/settings.html" && ["GET", "HEAD"].includes(request.method)) {
+                    const template = await env.ASSETS.fetch(new Request(new URL(targetPath, request.url)));
+                    if (request.method === "HEAD") return dashboardHtmlResponse(template, null);
+                    const html = await template.text();
+                    if (!template.ok) return dashboardHtmlResponse(template, html);
+                    try {
+                        return dashboardHtmlResponse(template, renderSettingsHtml(html, pageUser));
+                    } catch (error) {
+                        console.error("Settings rendering failed:", error?.name || "Error");
                         return dashboardHtmlResponse(template, html);
                     }
                 }
