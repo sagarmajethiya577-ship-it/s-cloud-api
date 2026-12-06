@@ -22,6 +22,7 @@ import { renderDashboardHtml, dashboardHtmlResponse } from "./dashboard-render.j
 import { renderFilesHtml } from "./files-render.js";
 import { renderManageSitesHtml } from "./manage-sites-render.js";
 import { renderSettingsHtml } from "./settings-render.js";
+import { renderUploadHtml } from "./upload-render.js";
 
 
 // ==================================================
@@ -9518,6 +9519,19 @@ export default {
                         return dashboardHtmlResponse(template, renderSettingsHtml(html, pageUser));
                     } catch (error) {
                         console.error("Settings rendering failed:", error?.name || "Error");
+                        return dashboardHtmlResponse(template, html);
+                    }
+                }
+                if (targetPath === "/upload.html" && ["GET", "HEAD"].includes(request.method)) {
+                    const template = await env.ASSETS.fetch(new Request(new URL(targetPath, request.url)));
+                    if (request.method === "HEAD") return dashboardHtmlResponse(template, null);
+                    const html = await template.text();
+                    if (!template.ok) return dashboardHtmlResponse(template, html);
+                    try {
+                        const limits = await v4UploadLimits(env, pageUser.id);
+                        return dashboardHtmlResponse(template, renderUploadHtml(html, pageUser, limits));
+                    } catch (error) {
+                        console.error("Upload rendering failed:", error?.name || "Error");
                         return dashboardHtmlResponse(template, html);
                     }
                 }

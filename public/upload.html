@@ -609,6 +609,7 @@
   </div>
 </div>
 
+    <script id="uploadInitialData" type="application/json">null</script>
     <script>
 
         /* =====================================================
@@ -1126,8 +1127,10 @@
         ====================================================== */
 
         document.addEventListener("DOMContentLoaded", function() {
-            loadUser();
-            refreshV4Limits();
+            if (document.getElementById("uploadInitialData")?.textContent.trim() !== "true") {
+                loadUser();
+                refreshV4Limits();
+            }
         });
 
 
