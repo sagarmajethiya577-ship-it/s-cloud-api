@@ -24,6 +24,7 @@ import { renderManageSitesHtml } from "./manage-sites-render.js";
 import { renderSettingsHtml } from "./settings-render.js";
 import { renderUploadHtml } from "./upload-render.js";
 import { renderApiHtml } from "./api-render.js";
+import { renderAdminHtml } from "./admin-render.js";
 
 
 // ==================================================
@@ -2983,6 +2984,61 @@ async function dashboardResponse(env, currentUser, url, corsHeaders) {
     }
 }
 
+async function ensureAdminTables(env) {
+    // Reuse the existing withdrawal tables and add only a small settings table.
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS scloud_admin_settings (id INTEGER PRIMARY KEY CHECK (id = 1), exchange_rate REAL NOT NULL DEFAULT 1, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`).run();
+    await env.DB.prepare(`INSERT OR IGNORE INTO scloud_admin_settings (id, exchange_rate) VALUES (1, 1)`).run();
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS withdrawal_settings (id INTEGER PRIMARY KEY, minimum_amount REAL NOT NULL DEFAULT 10.00, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`).run();
+    await env.DB.prepare(`INSERT OR IGNORE INTO withdrawal_settings (id, minimum_amount) VALUES (1, 10.00)`).run();
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS payout_method_settings (method TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, minimum_amount REAL NOT NULL DEFAULT 10, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`).run();
+    await env.DB.batch([
+        env.DB.prepare(`INSERT OR IGNORE INTO payout_method_settings (method, enabled, minimum_amount) VALUES ('upi', 1, 10)`),
+        env.DB.prepare(`INSERT OR IGNORE INTO payout_method_settings (method, enabled, minimum_amount) VALUES ('bank', 1, 10)`),
+        env.DB.prepare(`INSERT OR IGNORE INTO payout_method_settings (method, enabled, minimum_amount) VALUES ('paypal', 1, 10)`),
+        env.DB.prepare(`INSERT OR IGNORE INTO payout_method_settings (method, enabled, minimum_amount) VALUES ('crypto', 1, 10)`)
+    ]);
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS withdrawals (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, amount REAL NOT NULL, method TEXT NOT NULL, payment_details TEXT, status TEXT NOT NULL DEFAULT 'pending', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, processed_at TIMESTAMP, processed_by INTEGER, rejection_reason TEXT)`).run();
+    // Existing installations may have an older withdrawals schema. Add missing optional columns without deleting records.
+    const withdrawalColumns = await env.DB.prepare(`PRAGMA table_info(withdrawals)`).all();
+    const withdrawalColumnNames = new Set((withdrawalColumns.results || []).map(c => String(c.name)));
+    if (!withdrawalColumnNames.has('payment_details')) {
+        await env.DB.prepare(`ALTER TABLE withdrawals ADD COLUMN payment_details TEXT`).run();
+    }
+    if (!withdrawalColumnNames.has('payout_reference')) {
+        await env.DB.prepare(`ALTER TABLE withdrawals ADD COLUMN payout_reference TEXT`).run();
+    }
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS user_upload_limits (user_id INTEGER PRIMARY KEY, daily_limit INTEGER NULL, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`).run();
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS user_daily_upload_usage (user_id INTEGER NOT NULL, usage_date TEXT NOT NULL, uploads_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, usage_date))`).run();
+
+    await ensureV4Limits(env);
+}
+
+async function readAdminOverview(env) {
+    const [users, files, paid, pending] = await Promise.all([
+        env.DB.prepare(`SELECT COUNT(*) AS total FROM users`).first(),
+        env.DB.prepare(`SELECT COUNT(*) AS total FROM files`).first(),
+        env.DB.prepare(`SELECT COALESCE(SUM(amount), 0) AS total FROM withdrawals WHERE status = 'completed'`).first(),
+        env.DB.prepare(`SELECT COALESCE(SUM(amount), 0) AS total FROM withdrawals WHERE status = 'pending'`).first(),
+    ]);
+    const rate = await env.DB.prepare(`SELECT exchange_rate FROM scloud_admin_settings WHERE id = 1`).first();
+    return { total_users: Number(users?.total || 0), total_files: Number(files?.total || 0), total_paid: Number(paid?.total || 0), pending_amount: Number(pending?.total || 0), exchange_rate: Number(rate?.exchange_rate || 1) };
+}
+
+async function adminPageResponse(request, env, user) {
+    const template = await env.ASSETS.fetch(new Request(new URL('/admin.html', request.url)));
+    if (request.method === 'HEAD') return dashboardHtmlResponse(template, null);
+    const html = await template.text();
+    if (!template.ok) return dashboardHtmlResponse(template, html);
+    try {
+        await ensureAdminTables(env);
+        const data = await readAdminOverview(env);
+        return dashboardHtmlResponse(template, renderAdminHtml(html, user, data));
+    } catch (error) {
+        console.error('Admin rendering failed:', error?.name || 'Error');
+        return dashboardHtmlResponse(template, html);
+    }
+}
+
 export default {
     async fetch(
         request,
@@ -3775,17 +3831,18 @@ export default {
         const ADMIN_EMAIL = "sagarmajethiya444@gmail.com";
         const isAdminApi = url.pathname.startsWith("/api/admin/");
 
-        if (url.pathname === "/admin1061") {
+        if (["/admin1061", "/admin", "/admin.html"].includes(url.pathname)) {
             const adminPageUser = await getCurrentUser(request, env);
             if (!adminPageUser) {
                 const loginUrl = new URL("/", request.url);
-                loginUrl.searchParams.set("redirect", "/admin1061");
+                loginUrl.searchParams.set("redirect", url.pathname);
                 return Response.redirect(loginUrl.toString(), 302);
             }
             if (String(adminPageUser.email || "").toLowerCase() !== ADMIN_EMAIL) {
                 return new Response("Not Found", { status: 404, headers: { "Content-Type": "text/plain; charset=UTF-8", "Cache-Control": "no-store" } });
             }
-            return env.ASSETS.fetch(new Request(new URL("/admin.html", request.url), request));
+            if (!["GET", "HEAD"].includes(request.method)) return new Response("Method Not Allowed", {status: 405, headers: {"Allow": "GET, HEAD", "Cache-Control": "no-store"}});
+            return adminPageResponse(request, env, adminPageUser);
         }
 
         if (isAdminApi) {
@@ -3798,44 +3855,12 @@ export default {
             }
 
             try {
-                // Reuse the existing withdrawal tables and add only a small settings table.
-                await env.DB.prepare(`CREATE TABLE IF NOT EXISTS scloud_admin_settings (id INTEGER PRIMARY KEY CHECK (id = 1), exchange_rate REAL NOT NULL DEFAULT 1, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`).run();
-                await env.DB.prepare(`INSERT OR IGNORE INTO scloud_admin_settings (id, exchange_rate) VALUES (1, 1)`).run();
-                await env.DB.prepare(`CREATE TABLE IF NOT EXISTS withdrawal_settings (id INTEGER PRIMARY KEY, minimum_amount REAL NOT NULL DEFAULT 10.00, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`).run();
-                await env.DB.prepare(`INSERT OR IGNORE INTO withdrawal_settings (id, minimum_amount) VALUES (1, 10.00)`).run();
-                await env.DB.prepare(`CREATE TABLE IF NOT EXISTS payout_method_settings (method TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, minimum_amount REAL NOT NULL DEFAULT 10, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`).run();
-                await env.DB.batch([
-                    env.DB.prepare(`INSERT OR IGNORE INTO payout_method_settings (method, enabled, minimum_amount) VALUES ('upi', 1, 10)`),
-                    env.DB.prepare(`INSERT OR IGNORE INTO payout_method_settings (method, enabled, minimum_amount) VALUES ('bank', 1, 10)`),
-                    env.DB.prepare(`INSERT OR IGNORE INTO payout_method_settings (method, enabled, minimum_amount) VALUES ('paypal', 1, 10)`),
-                    env.DB.prepare(`INSERT OR IGNORE INTO payout_method_settings (method, enabled, minimum_amount) VALUES ('crypto', 1, 10)`)
-                ]);
-                await env.DB.prepare(`CREATE TABLE IF NOT EXISTS withdrawals (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, amount REAL NOT NULL, method TEXT NOT NULL, payment_details TEXT, status TEXT NOT NULL DEFAULT 'pending', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, processed_at TIMESTAMP, processed_by INTEGER, rejection_reason TEXT)`).run();
-                // Existing installations may have an older withdrawals schema. Add missing optional columns without deleting records.
-                const withdrawalColumns = await env.DB.prepare(`PRAGMA table_info(withdrawals)`).all();
-                const withdrawalColumnNames = new Set((withdrawalColumns.results || []).map(c => String(c.name)));
-                if (!withdrawalColumnNames.has('payment_details')) {
-                    await env.DB.prepare(`ALTER TABLE withdrawals ADD COLUMN payment_details TEXT`).run();
-                }
-                if (!withdrawalColumnNames.has('payout_reference')) {
-                    await env.DB.prepare(`ALTER TABLE withdrawals ADD COLUMN payout_reference TEXT`).run();
-                }
-                await env.DB.prepare(`CREATE TABLE IF NOT EXISTS user_upload_limits (user_id INTEGER PRIMARY KEY, daily_limit INTEGER NULL, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`).run();
-                await env.DB.prepare(`CREATE TABLE IF NOT EXISTS user_daily_upload_usage (user_id INTEGER NOT NULL, usage_date TEXT NOT NULL, uploads_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, usage_date))`).run();
-
                 const sendAdminJson = (payload, status = 200) => new Response(JSON.stringify(payload), { status, headers: { ...corsHeaders, ...jsonHeaders() } });
                 const path = url.pathname;
-                await ensureV4Limits(env);
+                await ensureAdminTables(env);
 
                 if (path === "/api/admin/overview" && request.method === "GET") {
-                    const [users, files, paid, pending] = await Promise.all([
-                        env.DB.prepare(`SELECT COUNT(*) AS total FROM users`).first(),
-                        env.DB.prepare(`SELECT COUNT(*) AS total FROM files`).first(),
-                        env.DB.prepare(`SELECT COALESCE(SUM(amount), 0) AS total FROM withdrawals WHERE status = 'completed'`).first(),
-                        env.DB.prepare(`SELECT COALESCE(SUM(amount), 0) AS total FROM withdrawals WHERE status = 'pending'`).first(),
-                    ]);
-                    const rate = await env.DB.prepare(`SELECT exchange_rate FROM scloud_admin_settings WHERE id = 1`).first();
-                    return sendAdminJson({ status: "success", data: { total_users: Number(users?.total || 0), total_files: Number(files?.total || 0), total_paid: Number(paid?.total || 0), pending_amount: Number(pending?.total || 0), exchange_rate: Number(rate?.exchange_rate || 1) } });
+                    return sendAdminJson({ status: "success", data: await readAdminOverview(env) });
                 }
 
                 if (path === "/api/admin/users" && request.method === "GET") {
@@ -9435,14 +9460,6 @@ export default {
             "/manage-sites.html",
             "/withdraw.html"
         ];
-
-        // The underlying admin document must not be directly accessible.
-        if (url.pathname === "/admin.html") {
-            const directAdminUser = await getCurrentUser(request, env);
-            if (!directAdminUser) return Response.redirect(new URL("/", request.url).toString(), 302);
-            if (String(directAdminUser.email || "").toLowerCase() !== "sagarmajethiya444@gmail.com") return new Response("Not Found", { status: 404 });
-            return env.ASSETS.fetch(new Request(new URL("/admin.html", request.url), request));
-        }
 
         const isProtectedPage =
             Object.prototype.hasOwnProperty.call(
