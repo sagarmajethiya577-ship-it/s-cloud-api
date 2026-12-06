@@ -326,6 +326,7 @@ echo $response;
         </div>
     </div>
 
+    <script id="apiInitialData" type="application/json">null</script>
     <script>
         // ==========================================
         // UI INTERACTIONS
@@ -571,7 +572,8 @@ echo $response;
                     "/api/key",
                     {
                         method: "GET",
-                        credentials: "include"
+                        credentials: "include",
+                        cache: "no-store"
                     }
                 );
 
@@ -758,7 +760,13 @@ echo $response;
         }
 
         document.addEventListener("DOMContentLoaded", () => {
-            loadUser();
+            let rendered = false;
+            try {
+                rendered = JSON.parse(document.getElementById("apiInitialData")?.textContent || "null") === true;
+            } catch (error) {
+                // Fall back to the existing profile request.
+            }
+            if (!rendered) loadUser();
             loadApiKey();
         });
 
