@@ -439,6 +439,7 @@
       <div class="flex items-start gap-3"><div id="msToastIcon" class="text-cyan-400 mt-0.5">●</div><div class="min-w-0 flex-1"><p id="msToastTitle" class="text-sm font-semibold text-white">Notice</p><p id="msToastMessage" class="text-xs text-gray-400 mt-1"></p></div><button type="button" aria-label="Dismiss notification" class="text-gray-500 hover:text-white" onclick="hideNotice()">✕</button></div>
     </div>
 
+    <script id="manageSitesInitialData" type="application/json">null</script>
     <script>
     'use strict';
     // Keep existing S-Cloud menu/profile mechanics. API contract unchanged from V1.2.
@@ -536,7 +537,19 @@
       el('profileName').textContent=name;el('profileMenuName').textContent=name;el('profileMenuEmail').textContent=u.email||'';
     }catch(e){console.warn('Profile unavailable:',e.message)}}
     el('refreshSites').addEventListener('click',refreshSites);
-    loadProfile();refreshSites();
+    function startManageSites(){
+      try {
+        const initial=JSON.parse(el('manageSitesInitialData').textContent);
+        if(initial && Array.isArray(initial.providers)){
+          // Attach the existing event handlers to the same initial provider state.
+          el('providerGrid').replaceChildren(...initial.providers.map(renderProvider));
+          el('siteStatus').textContent=initial.providers.length+' mirror servers available';
+          return;
+        }
+      } catch (_) { /* Use the original loading path if the snapshot is unavailable. */ }
+      loadProfile();refreshSites();
+    }
+    startManageSites();
     </script>
   </body>
 </html>

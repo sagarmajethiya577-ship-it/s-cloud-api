@@ -20,6 +20,7 @@ import {
 import { uploadToToxCloud } from "./toxcloud.js";
 import { renderDashboardHtml, dashboardHtmlResponse } from "./dashboard-render.js";
 import { renderFilesHtml } from "./files-render.js";
+import { renderManageSitesHtml } from "./manage-sites-render.js";
 
 
 // ==================================================
@@ -9490,6 +9491,20 @@ export default {
                         return dashboardHtmlResponse(template, renderFilesHtml(html, pageUser, files, url.origin));
                     } catch (error) {
                         console.error("Files rendering failed:", error?.name || "Error");
+                        return dashboardHtmlResponse(template, html);
+                    }
+                }
+                if (targetPath === "/manage-sites.html" && ["GET", "HEAD"].includes(request.method)) {
+                    const template = await env.ASSETS.fetch(new Request(new URL(targetPath, request.url)));
+                    if (request.method === "HEAD") return dashboardHtmlResponse(template, null);
+                    const html = await template.text();
+                    if (!template.ok) return dashboardHtmlResponse(template, html);
+                    try {
+                        await ensureMirrorSiteTables();
+                        const providers = await mirrorSiteListForUser(pageUser.id);
+                        return dashboardHtmlResponse(template, renderManageSitesHtml(html, pageUser, providers));
+                    } catch (error) {
+                        console.error("Manage Sites rendering failed:", error?.name || "Error");
                         return dashboardHtmlResponse(template, html);
                     }
                 }
