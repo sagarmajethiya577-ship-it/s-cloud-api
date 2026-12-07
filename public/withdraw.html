@@ -500,24 +500,8 @@
 
                                 <select id="payoutMethod"
                                         onchange="togglePaymentFields()"
-                                        class="w-full bg-[#0a0e17] border border-gray-700 rounded-xl px-4 py-3 text-sm text-gray-300 focus:outline-none focus:border-cyan-500 appearance-none shadow-inner cursor-pointer transition">
-
-                                    <option value="upi">
-                                        UPI (India Only)
-                                    </option>
-
-                                    <option value="bank">
-                                        Bank Transfer
-                                    </option>
-
-                                    <option value="paypal">
-                                        PayPal
-                                    </option>
-
-                                    <option value="crypto">
-                                        Crypto (USDT TRC20)
-                                    </option>
-
+                                        class="w-full bg-[#0a0e17] border border-gray-700 rounded-xl px-4 py-3 text-sm text-gray-300 focus:outline-none focus:border-cyan-500 appearance-none shadow-inner cursor-pointer transition" disabled>
+                                    <option value="">Loading payment methods...</option>
                                 </select>
 
                                 <div class="absolute inset-y-0 right-4 flex items-center pointer-events-none">
@@ -568,7 +552,7 @@
 
                             <!-- UPI -->
                             <div id="field-upi"
-                                 class="space-y-3">
+                                 class="space-y-3 hidden">
 
                                 <label class="block text-xs font-semibold text-cyan-400 uppercase tracking-wider">
                                     UPI Details
@@ -578,8 +562,7 @@
                                        id="upiId"
                                        placeholder="Enter UPI ID (e.g., user@ybl)"
                                        autocomplete="off"
-                                       class="w-full bg-[#0a0e17] border border-gray-700 focus:border-cyan-500 rounded-lg py-2.5 px-3 text-gray-300 outline-none transition-all shadow-inner text-sm"
-                                       required>
+                                       class="w-full bg-[#0a0e17] border border-gray-700 focus:border-cyan-500 rounded-lg py-2.5 px-3 text-gray-300 outline-none transition-all shadow-inner text-sm">
 
                             </div>
 
@@ -649,7 +632,7 @@
 
                         <!-- Submit -->
                         <button id="withdrawButton"
-                                type="submit"
+                                type="submit" disabled
                                 class="w-full mt-2 bg-gradient-to-r from-emerald-600 to-teal-500 hover:from-emerald-500 hover:to-teal-400 text-white font-bold py-3.5 px-4 rounded-xl transition-all duration-300 shadow-[0_0_15px_rgba(16,185,129,0.2)] hover:shadow-[0_0_20px_rgba(16,185,129,0.4)] flex items-center justify-center gap-2">
 
                             <svg class="w-5 h-5"
@@ -822,6 +805,7 @@
 
     </div>
 
+    <script id="withdrawInitialData" type="application/json">null</script>
     <script>
 
         // ==========================================
@@ -1292,46 +1276,54 @@
                     cache: "no-store"
                 });
                 const data = await response.json().catch(() => ({}));
-                const rate = Number(data.exchange_rate);
-
-                if (response.ok && data.status === "success" && Number.isFinite(rate) && rate > 0) {
-                    rateNode.textContent = rate.toLocaleString("en-IN", { maximumFractionDigits: 3 });
-                } else {
-                    rateNode.textContent = "—";
-                }
-                const methodSelect = document.getElementById("payoutMethod");
-                if (methodSelect && Array.isArray(data.methods)) {
-                    const current = methodSelect.value;
-                    const labels = { upi: "UPI (India Only)", bank: "Bank Transfer", paypal: "PayPal", crypto: "Crypto (USDT TRC20)" };
-                    payoutMethods = data.methods.filter(item => Number(item.enabled) === 1);
-                    methodSelect.innerHTML = payoutMethods.map(item => `<option value="${item.method}">${labels[item.method] || item.method}</option>`).join("");
-                    if (payoutMethods.some(item => item.method === current)) methodSelect.value = current;
-                    methodSelect.disabled = payoutMethods.length === 0;
-                    if (payoutMethods.length === 0) {
-                        const submit = document.querySelector('#withdrawForm button[type="submit"]');
-                        if (submit) submit.disabled = true;
-                        const amountInput = document.getElementById("withdrawAmount");
-                        if (amountInput) amountInput.placeholder = "No payment methods available";
-                    }
-                    const updateMethodMinimum = () => {
-                        const selected = payoutMethods.find(item => item.method === methodSelect.value);
-                        const amountInput = document.getElementById("withdrawAmount");
-                        minimumWithdrawal = selected ? Number(selected.minimum_amount || 0) : 0;
-                        if (amountInput) {
-                            amountInput.min = String(minimumWithdrawal);
-                            amountInput.placeholder = selected ? `Minimum Amount: $${minimumWithdrawal.toLocaleString("en-US", { maximumFractionDigits: 3 })}` : "No payment methods available";
-                        }
-                        const minDisplay = document.getElementById("minimumPayout");
-                        if (minDisplay) minDisplay.textContent = selected ? formatMoney(minimumWithdrawal) : "—";
-                        const amountHint = document.getElementById("amountHint");
-                        if (amountHint) amountHint.textContent = selected ? `Minimum amount: ${formatMoney(minimumWithdrawal)} • Available: ${formatMoney(currentBalance)}` : "No payment methods are currently available.";
-                    };
-                    methodSelect.onchange = () => { updateMethodMinimum(); togglePaymentFields(); };
-                    updateMethodMinimum();
-                }
+                if (response.ok && data.status === "success" && Array.isArray(data.methods)) applyPayoutInfo(data);
+                else applyPayoutInfo({status: "error", methods: []});
             } catch (error) {
                 console.error("Payout settings error:", error);
+                applyPayoutInfo({status: "error", methods: []});
+            }
+        }
+
+        function applyPayoutInfo(data) {
+            const rateNode = document.getElementById("payoutExchangeRate");
+            if (!rateNode) return;
+            const rate = Number(data.exchange_rate);
+
+            if (data.status === "success" && Number.isFinite(rate) && rate > 0) {
+                rateNode.textContent = rate.toLocaleString("en-IN", { maximumFractionDigits: 3 });
+            } else {
                 rateNode.textContent = "—";
+            }
+            const methodSelect = document.getElementById("payoutMethod");
+            if (methodSelect && Array.isArray(data.methods)) {
+                const current = methodSelect.value;
+                const labels = { upi: "UPI (India Only)", bank: "Bank Transfer", paypal: "PayPal", crypto: "Crypto (USDT TRC20)" };
+                payoutMethods = data.methods.filter(item => Object.hasOwn(labels, item.method) && Number(item.enabled) === 1);
+                methodSelect.innerHTML = payoutMethods.map(item => `<option value="${item.method}">${labels[item.method] || item.method}</option>`).join("");
+                if (payoutMethods.some(item => item.method === current)) methodSelect.value = current;
+                methodSelect.disabled = payoutMethods.length === 0;
+                const submit = document.querySelector('#withdrawForm button[type="submit"]');
+                if (submit) submit.disabled = payoutMethods.length === 0 || withdrawalSubmitting;
+                if (payoutMethods.length === 0) {
+                    const amountInput = document.getElementById("withdrawAmount");
+                    if (amountInput) amountInput.placeholder = "No payment methods available";
+                }
+                const updateMethodMinimum = () => {
+                    const selected = payoutMethods.find(item => item.method === methodSelect.value);
+                    const amountInput = document.getElementById("withdrawAmount");
+                    minimumWithdrawal = selected ? Number(selected.minimum_amount || 0) : 0;
+                    if (amountInput) {
+                        amountInput.min = String(minimumWithdrawal);
+                        amountInput.placeholder = selected ? `Minimum Amount: $${minimumWithdrawal.toLocaleString("en-US", { maximumFractionDigits: 3 })}` : "No payment methods available";
+                    }
+                    const minDisplay = document.getElementById("minimumPayout");
+                    if (minDisplay) minDisplay.textContent = selected ? formatMoney(minimumWithdrawal) : "—";
+                    const amountHint = document.getElementById("amountHint");
+                    if (amountHint) amountHint.textContent = selected ? `Minimum amount: ${formatMoney(minimumWithdrawal)} • Available: ${formatMoney(currentBalance)}` : "No payment methods are currently available.";
+                };
+                methodSelect.onchange = () => { updateMethodMinimum(); togglePaymentFields(); };
+                updateMethodMinimum();
+                togglePaymentFields();
             }
         }
 
@@ -1410,8 +1402,9 @@
                 const amountHint =
                     document.getElementById("amountHint");
 
-                amountHint.textContent =
-                    `Available: ${formatMoney(currentBalance)}`;
+                amountHint.textContent = payoutMethods.length
+                    ? `Minimum amount: ${formatMoney(minimumWithdrawal)} • Available: ${formatMoney(currentBalance)}`
+                    : `Available: ${formatMoney(currentBalance)}`;
 
                 renderHistory(
                     Array.isArray(data.history)
@@ -1693,6 +1686,11 @@
                 return;
             }
 
+            if (!payoutMethods.some(item => item.method === method)) {
+                showToast("error", "Payment Method Unavailable", "Please select an available payment method.");
+                return;
+            }
+
             const paymentDetails =
                 collectPaymentDetails(method);
 
@@ -1836,7 +1834,9 @@
                     "withdrawForm"
                 ).reset();
 
-                togglePaymentFields();
+                const methodSelect = document.getElementById("payoutMethod");
+                if (typeof methodSelect.onchange === "function") methodSelect.onchange();
+                else togglePaymentFields();
 
                 button.innerHTML = `
                     <svg class="w-5 h-5"
@@ -1935,8 +1935,16 @@
             "DOMContentLoaded",
             async function() {
 
+                const initial = JSON.parse(document.getElementById("withdrawInitialData")?.textContent || "null");
+                if (initial && Number.isFinite(initial.balance)) {
+                    currentBalance = initial.balance;
+                    applyPayoutInfo(initial.payout);
+                    document.querySelectorAll("[data-withdraw-date]").forEach(node => {
+                        node.textContent = formatDate(node.getAttribute("data-withdraw-date"));
+                    });
+                    return;
+                }
                 togglePaymentFields();
-
                 await Promise.all([
                     loadUser(),
                     loadWithdrawalData(),

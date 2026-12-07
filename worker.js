@@ -25,6 +25,7 @@ import { renderSettingsHtml } from "./settings-render.js";
 import { renderUploadHtml } from "./upload-render.js";
 import { renderApiHtml } from "./api-render.js";
 import { renderAdminHtml } from "./admin-render.js";
+import { renderWithdrawHtml } from "./withdraw-render.js";
 
 
 // ==================================================
@@ -5932,28 +5933,70 @@ export default {
         }
 
 
+        async function payoutInfoData() {
+            await env.DB.prepare(`CREATE TABLE IF NOT EXISTS scloud_admin_settings (id INTEGER PRIMARY KEY CHECK (id = 1), exchange_rate REAL NOT NULL DEFAULT 1, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`).run();
+            await env.DB.prepare(`INSERT OR IGNORE INTO scloud_admin_settings (id, exchange_rate) VALUES (1, 1)`).run();
+            await env.DB.prepare(`CREATE TABLE IF NOT EXISTS payout_method_settings (method TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, minimum_amount REAL NOT NULL DEFAULT 10, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`).run();
+            await env.DB.batch([
+                env.DB.prepare(`INSERT OR IGNORE INTO payout_method_settings (method, enabled, minimum_amount) VALUES ('upi', 1, 10)`),
+                env.DB.prepare(`INSERT OR IGNORE INTO payout_method_settings (method, enabled, minimum_amount) VALUES ('bank', 1, 10)`),
+                env.DB.prepare(`INSERT OR IGNORE INTO payout_method_settings (method, enabled, minimum_amount) VALUES ('paypal', 1, 10)`),
+                env.DB.prepare(`INSERT OR IGNORE INTO payout_method_settings (method, enabled, minimum_amount) VALUES ('crypto', 1, 10)`)
+            ]);
+            const [rate, methods] = await Promise.all([
+                env.DB.prepare(`SELECT exchange_rate FROM scloud_admin_settings WHERE id = 1`).first(),
+                env.DB.prepare(`SELECT method, enabled, minimum_amount FROM payout_method_settings`).all()
+            ]);
+            return { status: 'success', exchange_rate: Number(rate?.exchange_rate ?? 1), methods: methods.results || [] };
+        }
+
         // Public exchange rate displayed on the withdrawal page.
         if (url.pathname === "/api/payout-info" && request.method === "GET") {
             try {
-                await env.DB.prepare(`CREATE TABLE IF NOT EXISTS scloud_admin_settings (id INTEGER PRIMARY KEY CHECK (id = 1), exchange_rate REAL NOT NULL DEFAULT 1, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`).run();
-                await env.DB.prepare(`INSERT OR IGNORE INTO scloud_admin_settings (id, exchange_rate) VALUES (1, 1)`).run();
                 await ensureWithdrawalTables(env);
-                await env.DB.prepare(`CREATE TABLE IF NOT EXISTS payout_method_settings (method TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, minimum_amount REAL NOT NULL DEFAULT 10, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`).run();
-                await env.DB.batch([
-                    env.DB.prepare(`INSERT OR IGNORE INTO payout_method_settings (method, enabled, minimum_amount) VALUES ('upi', 1, 10)`),
-                    env.DB.prepare(`INSERT OR IGNORE INTO payout_method_settings (method, enabled, minimum_amount) VALUES ('bank', 1, 10)`),
-                    env.DB.prepare(`INSERT OR IGNORE INTO payout_method_settings (method, enabled, minimum_amount) VALUES ('paypal', 1, 10)`),
-                    env.DB.prepare(`INSERT OR IGNORE INTO payout_method_settings (method, enabled, minimum_amount) VALUES ('crypto', 1, 10)`)
-                ]);
-                const [rate, methods] = await Promise.all([
-                    env.DB.prepare(`SELECT exchange_rate FROM scloud_admin_settings WHERE id = 1`).first(),
-                    env.DB.prepare(`SELECT method, enabled, minimum_amount FROM payout_method_settings`).all()
-                ]);
-                return jsonResponse({ status: 'success', exchange_rate: Number(rate?.exchange_rate ?? 1), methods: methods.results || [] });
+                return jsonResponse(await payoutInfoData());
             } catch (error) {
                 console.error('Payout info error:', error);
                 return jsonResponse({ status: 'error', message: 'Unable to load payout settings' }, 500);
             }
+        }
+
+        async function withdrawalData(user) {
+            const pending = await env.DB.prepare(`
+                SELECT COALESCE(SUM(amount), 0) AS total
+                FROM withdrawals
+                WHERE user_id = ?
+                AND status = 'pending'
+            `).bind(user.id).first();
+
+            const paid = await env.DB.prepare(`
+                SELECT COALESCE(SUM(amount), 0) AS total
+                FROM withdrawals
+                WHERE user_id = ?
+                AND status = 'completed'
+            `).bind(user.id).first();
+
+            const history = await env.DB.prepare(`
+                SELECT
+                    id,
+                    amount,
+                    method,
+                    status,
+                    requested_at AS created_at,
+                    processed_at,
+                    rejection_reason
+                FROM withdrawals
+                WHERE user_id = ?
+                ORDER BY id DESC
+            `).bind(user.id).all();
+
+            return {
+                status: "success",
+                balance: Number(user.balance || 0),
+                pendingAmount: Number(pending?.total || 0),
+                totalPaid: Number(paid?.total || 0),
+                history: history.results || []
+            };
         }
 
         // ==================================================
@@ -5972,41 +6015,7 @@ export default {
             await ensureWithdrawalTables(env);
 
             if (request.method === "GET") {
-                const pending = await env.DB.prepare(`
-                    SELECT COALESCE(SUM(amount), 0) AS total
-                    FROM withdrawals
-                    WHERE user_id = ?
-                    AND status = 'pending'
-                `).bind(user.id).first();
-
-                const paid = await env.DB.prepare(`
-                    SELECT COALESCE(SUM(amount), 0) AS total
-                    FROM withdrawals
-                    WHERE user_id = ?
-                    AND status = 'completed'
-                `).bind(user.id).first();
-
-                const history = await env.DB.prepare(`
-                    SELECT
-                        id,
-                        amount,
-                        method,
-                        status,
-                        requested_at AS created_at,
-                        processed_at,
-                        rejection_reason
-                    FROM withdrawals
-                    WHERE user_id = ?
-                    ORDER BY id DESC
-                `).bind(user.id).all();
-
-                return jsonResponse({
-                    status: "success",
-                    balance: Number(user.balance || 0),
-                    pendingAmount: Number(pending?.total || 0),
-                    totalPaid: Number(paid?.total || 0),
-                    history: history.results || []
-                });
+                return jsonResponse(await withdrawalData(user));
             }
 
             if (request.method === "POST") {
@@ -9545,6 +9554,22 @@ export default {
                         return dashboardHtmlResponse(template, renderApiHtml(html, pageUser));
                     } catch (error) {
                         console.error("API page rendering failed:", error?.name || "Error");
+                        return dashboardHtmlResponse(template, html);
+                    }
+                }
+                if (targetPath === "/withdraw.html" && ["GET", "HEAD"].includes(request.method)) {
+                    const template = await env.ASSETS.fetch(new Request(new URL(targetPath, request.url)));
+                    if (request.method === "HEAD") return dashboardHtmlResponse(template, null);
+                    const html = await template.text();
+                    if (!template.ok) return dashboardHtmlResponse(template, html);
+                    try {
+                        await ensureWithdrawalTables(env);
+                        const [withdrawal, payout] = await Promise.all([
+                            withdrawalData(pageUser), payoutInfoData()
+                        ]);
+                        return dashboardHtmlResponse(template, renderWithdrawHtml(html, pageUser, withdrawal, payout));
+                    } catch (error) {
+                        console.error("Withdraw rendering failed:", error?.name || "Error");
                         return dashboardHtmlResponse(template, html);
                     }
                 }
