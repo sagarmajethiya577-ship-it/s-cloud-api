@@ -3676,19 +3676,6 @@ export default {
                             show_on_download=excluded.show_on_download, updated_at=CURRENT_TIMESTAMP`)
                             .bind(mirrorUser.id, provider.id, body.visible ? 1 : 0).run();
                     }
-                    if (body.visible && ['gofile','pixeldrain','toxcloud'].includes(provider.id) &&
-                        String(env.SCLOUD_JOBS_ENABLED||'false').toLowerCase()==='true') {
-                        try {
-                            await ensureScloudJobTables(env);
-                            const jobProvider=provider.id==='toxcloud'?'toxcloud':'pdlink';
-                            const policy=await getMirrorUploadPolicy(mirrorUser.id,env);
-                            if (policy[jobProvider]) await env.DB.prepare(`UPDATE scloud_mirror_jobs
-                                SET state='queued',available_at=?,updated_at=CURRENT_TIMESTAMP
-                                WHERE provider=? AND state='paused' AND file_id IN
-                                (SELECT short_id FROM files WHERE user_id=? AND status='active')`)
-                                .bind(Date.now(),jobProvider,mirrorUser.id).run();
-                        } catch(error) { console.warn('[SCLOUD JOBS] Wake on visibility change failed; hourly fallback will retry'); }
-                    }
                     return mirrorSiteReply({status:'success',provider:provider.id,visible:body.visible});
                 }
                 if (!provider.accepts_key) return mirrorSiteReply({status:'error',message:'This server has no user API key'},400);
@@ -3774,14 +3761,6 @@ export default {
                         statements.push(env.DB.prepare(`INSERT INTO user_mirror_sites(user_id,provider,show_on_download)
                             SELECT id,?,1 FROM users WHERE id=? ON CONFLICT(user_id,provider) DO UPDATE SET
                             show_on_download=1,updated_at=CURRENT_TIMESTAMP`).bind(provider,userId));
-                        // Wake this account's existing paused PDLink jobs only, not running/done jobs.
-                        if (String(env.SCLOUD_JOBS_ENABLED||'false').toLowerCase()==='true' &&
-                            await env.DB.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='scloud_mirror_jobs'").first()) {
-                            statements.push(env.DB.prepare(`UPDATE scloud_mirror_jobs SET state='queued',available_at=?,updated_at=CURRENT_TIMESTAMP
-                                WHERE provider='pdlink' AND state='paused' AND file_id IN
-                                (SELECT short_id FROM files WHERE user_id=? AND status='active' AND COALESCE(pdlink_share_id,'')='')`)
-                                .bind(Date.now(),userId));
-                        }
                     }
                     await env.DB.batch(statements);
                     return mirrorSiteReply({status:'success',user_id:userId,provider,locked:body.locked});
@@ -7476,6 +7455,8 @@ export default {
                 // We never use the source reference for automatic deletion.
                 // --------------------------------------
 
+                const jobsEnabled = String(env.SCLOUD_JOBS_ENABLED || "false").toLowerCase() === "true";
+                const registrationPolicy = jobsEnabled ? await getMirrorUploadPolicy(currentUser.id, env) : null;
                 await env.DB.batch([
                     env.DB.prepare(
                         `INSERT INTO files
@@ -7504,8 +7485,8 @@ export default {
                         "active"
                     )
                     ,
-                    ...(String(env.SCLOUD_JOBS_ENABLED || "false").toLowerCase() === "true"
-                        ? newMirrorJobStatements(shortId, env)
+                    ...(jobsEnabled
+                        ? newMirrorJobStatements(shortId, env, registrationPolicy)
                         : [])
                 ]);
 
@@ -7863,7 +7844,9 @@ export default {
                         return syncChain;
                     };
                     const dispatchStartedAt = Date.now();
-                    const fastStart = Promise.allSettled(["pdlink", "toxcloud", "drivetot"].map(async provider => {
+                    const initialProviders = ["pdlink", "toxcloud", "drivetot"].filter(provider =>
+                        provider === "drivetot" || registrationPolicy?.[provider]);
+                    const fastStart = Promise.allSettled(initialProviders.map(async provider => {
                         const result = await executeScloudMirrorJob(shortId, provider, env, getMirrorUploadPolicy, syncLatest, {fastStart:true});
                         // A quick read-only extraction attempt if Drivetot is ready
                         // early; no extra upload. Slow responses remain with Cron.

@@ -7,6 +7,19 @@ import { uploadToDrivetot, extractLinksFromDrivetot } from "./drivetot-scraper.j
 import { deleteTrackedDriveCopy } from "./drive-handler.js";
 
 const PROVIDERS = new Set(["pdlink", "toxcloud", "drivetot", "extract"]);
+const optionalProvider = provider => provider === "pdlink" || provider === "toxcloud";
+// Match durable failure records, not untouched backlog or OFF claims.
+const optionalRetryFilter = `provider IN ('pdlink','toxcloud') AND state='queued' AND attempts > 0
+  AND last_error IN (
+    provider || ': provider response unavailable or submission failed',
+    provider || ': provider response unavailable or submission failed [provider retry-after]',
+    provider || ': quota reported',
+    provider || ': quota reported [provider retry-after]',
+    provider || ': pre-submission failure',
+    provider || ': pre-submission failure [provider retry-after]',
+    'Lease expired; automatic retry scheduled'
+  )`;
+const visitStates = new Set(["queued", "paused", "review", "safe_review"]);
 const isRealLink = value => typeof value === "string" &&
   value.length > 12 && value !== "Not Found" && /^https:\/\//i.test(value);
 const nowMs = () => Date.now();
@@ -54,6 +67,10 @@ async function initializeJobTables(env) {
   )`).run();
   await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_scloud_mirror_job_due
     ON scloud_mirror_jobs(state, available_at)`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_scloud_mirror_provider_due
+    ON scloud_mirror_jobs(provider, state, available_at)`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_scloud_optional_retry_due
+    ON scloud_mirror_jobs(available_at, file_id, provider) WHERE ${optionalRetryFilter}`).run();
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS scloud_drive_cleanup_jobs (
     copied_drive_id TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL,
@@ -72,15 +89,15 @@ async function initializeJobTables(env) {
     ON scloud_drive_cleanup_jobs(state, available_at)`).run();
 }
 
-export function newMirrorJobStatements(fileId, env) {
+export function newMirrorJobStatements(fileId, env, policy) {
   if (!/^[a-zA-Z0-9_-]{6,128}$/.test(String(fileId))) {
     throw new Error("Invalid job file ID");
   }
   return ["pdlink", "toxcloud", "drivetot"].map(provider => env.DB.prepare(`
     INSERT OR IGNORE INTO scloud_mirror_jobs
       (file_id, provider, state, available_at)
-    VALUES (?, ?, 'queued', ?)
-  `).bind(fileId, provider, nowMs()));
+    VALUES (?, ?, ?, ?)
+  `).bind(fileId, provider, optionalProvider(provider) && !policy?.[provider] ? 'paused' : 'queued', nowMs()));
 }
 
 export async function hasCronMirrorJobs(fileId, env) {
@@ -115,12 +132,17 @@ async function markJob(env, fileId, provider, token, state, error = null, availa
 // Existing Main Worker handles the API keys and the canonical sync format.
 export async function executeScloudMirrorJob(fileId, provider, env, uploadPolicy, syncDownloadMetadata, options = {}) {
   if (!PROVIDERS.has(provider)) throw new Error("Unsupported job provider");
+  const optional = optionalProvider(provider);
+  // Cron can retry only durable failures; it cannot start untouched optional jobs.
   const token = crypto.randomUUID();
   const now = nowMs();
+  const allowedStates = optional && options.publicEntry
+    ? "state IN ('queued','paused','review','safe_review')"
+    : optional && !options.fastStart ? optionalRetryFilter : "state = 'queued'";
   const claim = await env.DB.prepare(`UPDATE scloud_mirror_jobs
     SET state = 'running', attempts = attempts + 1,
         lease_token = ?, lease_until = ?, updated_at = CURRENT_TIMESTAMP
-    WHERE file_id = ? AND provider = ? AND state = 'queued' AND ${options.publicEntry ? publicRetryCondition : 'available_at <= ?'}
+    WHERE file_id = ? AND provider = ? AND ${allowedStates} AND ${publicRetryCondition}
     RETURNING attempts, available_at, last_error`
   ).bind(token, now + 480000, fileId, provider, now).first();
   if (!claim) return { state: "not_due" };
@@ -155,7 +177,7 @@ export async function executeScloudMirrorJob(fileId, provider, env, uploadPolicy
     if (provider === 'pdlink' || provider === 'toxcloud') {
       const policy = await uploadPolicy(record.user_id, env);
       if (!policy[provider]) {
-        await markJob(env, fileId, provider, token, 'paused');
+        await markJob(env, fileId, provider, token, 'paused', claim.last_error, claim.available_at);
         return { state: 'paused' };
       }
     }
@@ -322,7 +344,15 @@ export async function healScloudMirrorJobs(fileId, env, uploadPolicy, syncDownlo
   if (needsExtract) wanted.push('extract');
   if (!record.pdlink_share_id) wanted.push('pdlink');
   if (!record.toxcloud_url) wanted.push('toxcloud');
-  const chosen = wanted.filter(p=>jobs.get(p)?.state==='queued' && Number(jobs.get(p).available_at)<=now);
+  let chosen = wanted.filter(p=>{
+    const job = jobs.get(p);
+    return job && (optionalProvider(p) ? visitStates.has(job.state) : job.state==='queued') && Number(job.available_at)<=now;
+  });
+  if (chosen.some(optionalProvider)) {
+    // Avoid taking leases or writing rows on every visit while a mirror is OFF.
+    const policy = await uploadPolicy(record.user_id,env);
+    chosen = chosen.filter(p=>!optionalProvider(p) || policy[p]);
+  }
   if (!chosen.length) return;
   // The atomic claim and policy recheck in the executor remain authoritative.
   const results = await Promise.allSettled(chosen.slice(0,3).map(async provider=>{
@@ -347,26 +377,11 @@ export async function reconcileScloudJobs(env, uploadPolicy, {maintenance=false}
     available_at=CASE WHEN provider='extract' THEN ? ELSE ? END, updated_at=CURRENT_TIMESTAMP
     WHERE state='running' AND lease_until < ?`).bind(now,now+300000,now).run();
   if (!maintenance) return {maintenance:false,cleanup_enabled:false};
-  // Check each paused owner's current policy once. No periodic write for disabled providers.
-  const owners = await env.DB.prepare(`SELECT DISTINCT f.user_id
-    FROM scloud_mirror_jobs j JOIN files f ON f.short_id=j.file_id
-    WHERE j.state='paused' AND j.provider IN ('pdlink','toxcloud') AND f.status='active'`).all();
-  for (const owner of owners.results || []) {
-    const rule=await uploadPolicy(owner.user_id,env);
-    for (const provider of ['pdlink','toxcloud']) {
-      if (!rule[provider]) continue;
-      await env.DB.prepare(`UPDATE scloud_mirror_jobs SET state='queued',available_at=?,updated_at=CURRENT_TIMESTAMP
-        WHERE provider=? AND state='paused' AND file_id IN
-          (SELECT short_id FROM files WHERE user_id=? AND status='active')`).bind(now,provider,owner.user_id).run();
-    }
-  }
-  // Do not shorten existing cooldowns. The former migration query did that
-  // every minute, which would defeat the longer retry policy.
-  // Recover legacy review jobs without a visitor. Keep attempts.
-  // executeScloudMirrorJob rechecks current policy and saved links before sending.
+  // Paused optional mirrors are never reactivated by maintenance.
+  // Legacy review recovery remains automatic only for Drivetot.
   await env.DB.prepare(`UPDATE scloud_mirror_jobs SET state='queued',available_at=?,updated_at=CURRENT_TIMESTAMP
     WHERE (file_id,provider) IN (SELECT j.file_id,j.provider FROM scloud_mirror_jobs j
-      JOIN files f ON f.short_id=j.file_id WHERE j.state IN ('review','safe_review') AND j.provider<>'extract'
+      JOIN files f ON f.short_id=j.file_id WHERE j.state IN ('review','safe_review') AND j.provider='drivetot'
       AND j.available_at<=?
       AND j.updated_at<=datetime('now','-5 minutes')
       AND COALESCE(f.status,'')<>'deleted' ORDER BY j.updated_at LIMIT 20)
