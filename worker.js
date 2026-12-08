@@ -26,6 +26,7 @@ import { renderUploadHtml } from "./upload-render.js";
 import { renderApiHtml } from "./api-render.js";
 import { renderAdminHtml } from "./admin-render.js";
 import { renderWithdrawHtml } from "./withdraw-render.js";
+import { createWithdrawal, rejectWithdrawal, isWithdrawalConflict } from "./withdrawal-transactions.js";
 
 
 // ==================================================
@@ -3944,12 +3945,15 @@ export default {
                 }
 
                 if (path === "/api/admin/payout" && request.method === "POST") {
-                    const body = await request.json();
+                    if (!mirrorSiteSameOrigin()) return sendAdminJson({ status: 'error', message: 'Invalid request origin' }, 403);
+                    let body;
+                    try { body = await request.json(); } catch { return sendAdminJson({ status: 'error', message: 'Invalid JSON' }, 400); }
+                    if (!body || typeof body !== 'object' || Array.isArray(body)) return sendAdminJson({ status: 'error', message: 'Invalid payout action' }, 400);
                     const withdrawalId = Number(body.withdrawal_id);
                     const action = String(body.action || '').toLowerCase();
                     const reference = String(body.reference || '').trim().slice(0, 120);
                     const reason = String(body.reason || '').trim().slice(0, 500);
-                    if (!Number.isInteger(withdrawalId) || withdrawalId < 1 || !['approve', 'reject', 'paid'].includes(action)) return sendAdminJson({ status: 'error', message: 'Invalid payout action' }, 400);
+                    if (!Number.isSafeInteger(withdrawalId) || withdrawalId < 1 || !['approve', 'reject', 'paid'].includes(action)) return sendAdminJson({ status: 'error', message: 'Invalid payout action' }, 400);
                     const row = await env.DB.prepare(`SELECT id, user_id, amount, status FROM withdrawals WHERE id = ?`).bind(withdrawalId).first();
                     if (!row) return sendAdminJson({ status: 'error', message: 'Withdrawal not found' }, 404);
                     if (action === 'approve') {
@@ -3961,9 +3965,13 @@ export default {
                     if (action === 'reject') {
                         if (!['pending', 'approved'].includes(row.status)) return sendAdminJson({ status: 'error', message: 'Only pending or approved requests can be rejected' }, 409);
                         if (!reason) return sendAdminJson({ status: 'error', message: 'Rejection reason is required' }, 400);
-                        const upd = await env.DB.prepare(`UPDATE withdrawals SET status='rejected', processed_at=CURRENT_TIMESTAMP, processed_by=?, rejection_reason=? WHERE id=? AND status=?`).bind(adminUser.id, reason, withdrawalId, row.status).run();
-                        if (!upd.meta?.changes) return sendAdminJson({ status: 'error', message: 'Request was already processed; refresh and try again' }, 409);
-                        await env.DB.prepare(`UPDATE users SET balance = balance + ? WHERE id = ?`).bind(Number(row.amount), Number(row.user_id)).run();
+                        try {
+                            await rejectWithdrawal(env.DB, row, adminUser.id, reason);
+                        } catch (error) {
+                            if (isWithdrawalConflict(error)) return sendAdminJson({ status: 'error', message: 'Withdrawal or balance changed; refresh before trying again' }, 409);
+                            console.error('Withdrawal refund could not be verified:', error?.name || 'Error');
+                            return sendAdminJson({ status: 'error', message: 'Refund result could not be verified. Check payout status and balance before retrying.' }, 503);
+                        }
                         return sendAdminJson({ status: 'success', message: 'Withdrawal rejected and amount returned to user balance' });
                     }
                     if (row.status !== 'approved') return sendAdminJson({ status: 'error', message: 'Approve the request first; only approved requests can be marked Paid' }, 409);
@@ -6019,6 +6027,7 @@ export default {
             }
 
             if (request.method === "POST") {
+                if (!mirrorSiteSameOrigin()) return jsonResponse({ status: "error", message: "Invalid request origin" }, 403);
                 let body;
 
                 try {
@@ -6029,10 +6038,15 @@ export default {
                         400
                     );
                 }
-
+                if (!body || typeof body !== 'object' || Array.isArray(body)) {
+                    return jsonResponse({ status: "error", message: "Invalid withdrawal request" }, 400);
+                }
                 const amount = Number(body.amount);
                 const method = String(body.method || "").toLowerCase();
                 const details = body.paymentDetails || {};
+                if (!['number', 'string'].includes(typeof body.amount) || !Number.isFinite(amount) || amount <= 0 || typeof details !== 'object' || Array.isArray(details)) {
+                    return jsonResponse({ status: "error", message: "Enter a positive withdrawal amount and valid payment details" }, 400);
+                }
 
                 if (! ["upi", "bank", "paypal", "crypto"].includes(method)) {
                     return jsonResponse({ status: "error", message: "Invalid payment method" }, 400);
@@ -6045,7 +6059,10 @@ export default {
                 }
                 const minimum = Number(methodSettings.minimum_amount ?? 0);
 
-                if (!Number.isFinite(amount) || amount < minimum) {
+                if (!Number.isFinite(minimum) || minimum < 0) {
+                    return jsonResponse({ status: "error", message: "Invalid payout settings; please try again later" }, 503);
+                }
+                if (amount < minimum) {
                     return jsonResponse({
                         status: "error",
                         message: `Minimum withdrawal is $${minimum.toLocaleString("en-US", { maximumFractionDigits: 3 })}`
@@ -6121,39 +6138,20 @@ export default {
                     }, 400);
                 }
 
-                const balanceUpdate = env.DB.prepare(`
-                    UPDATE users
-                    SET balance = balance - ?
-                    WHERE id = ?
-                    AND balance >= ?
-                `).bind(amount, user.id, amount);
-
-                const withdrawalInsert = env.DB.prepare(`
-                    INSERT INTO withdrawals
-                    (user_id, amount, method, payment_details, status)
-                    VALUES (?, ?, ?, ?, 'pending')
-                `).bind(
-                    user.id,
-                    amount,
-                    method,
-                    paymentDetailsJson
-                );
-
-                await env.DB.batch([
-                    balanceUpdate,
-                    withdrawalInsert
-                ]);
-
-                const updatedUser = await env.DB.prepare(`
-                    SELECT balance
-                    FROM users
-                    WHERE id = ?
-                `).bind(user.id).first();
-
+                let balance;
+                try {
+                    balance = await createWithdrawal(env.DB, user.id, amount, method, paymentDetailsJson);
+                } catch (error) {
+                    if (isWithdrawalConflict(error)) {
+                        return jsonResponse({ status: "error", message: "Balance or payment settings changed. Refresh and try again." }, 409);
+                    }
+                    console.error('Withdrawal transaction could not be verified:', error?.name || 'Error');
+                    return jsonResponse({ status: "error", message: "Withdrawal result could not be verified. Check your withdrawal history and balance before retrying." }, 503);
+                }
                 return jsonResponse({
                     status: "success",
                     message: "Withdrawal request submitted successfully",
-                    balance: Number(updatedUser?.balance || 0)
+                    balance
                 });
             }
 
