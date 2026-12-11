@@ -27,7 +27,6 @@ import { renderApiHtml } from "./api-render.js";
 import { renderAdminHtml } from "./admin-render.js";
 import { renderWithdrawHtml } from "./withdraw-render.js";
 import { createWithdrawal, rejectWithdrawal, isWithdrawalConflict } from "./withdrawal-transactions.js";
-import { downloadVisitCookie, authorizeDownloadClick, verifiedDownloadRedirect } from "./download-gate.js";
 
 
 // ==================================================
@@ -8304,7 +8303,6 @@ export default {
 
                 const fileResponseHeaders = new Headers({
                     "Content-Type": "application/json",
-                    "Cache-Control": "no-store",
                     ...corsHeaders
                 });
                 return new Response(
@@ -8383,7 +8381,7 @@ export default {
                                 instantReady,
 
                             links:
-                                null
+                                cachedLinks
                         }
                     }),
                     {
@@ -8637,9 +8635,6 @@ export default {
     "Cache-Control": "no-store"
   });
 
-  const downloadVisit = await downloadVisitCookie(request, env, fileId);
-  if (downloadVisit) redirectHeaders.append("Set-Cookie", downloadVisit);
-
   if (shouldSetVisitorCookie) {
     redirectHeaders.append(
       "Set-Cookie",
@@ -8776,7 +8771,7 @@ export default {
                     JSON.stringify({
                         status: "success",
                         ready,
-                        links: null,
+                        links,
                         mirrors: {
                             hubcloud:
                                 !!record.hubcloud_url &&
@@ -8835,7 +8830,8 @@ export default {
         // ==================================================
 
         if (
-            url.pathname.startsWith("/go/")
+            url.pathname.startsWith("/go/") &&
+            request.method === "GET"
         ) {
             const parts =
                 url.pathname
@@ -8868,9 +8864,6 @@ export default {
                 );
             }
 
-            const gate = await authorizeDownloadClick(request, env, ctx, shortId, action);
-            if (gate) return gate;
-
             try {
                 const record =
                     await env.DB
@@ -8898,8 +8891,8 @@ export default {
                 }
 
                 if (
-                    record.status !==
-                    "active"
+                    record.status ===
+                    "deleted"
                 ) {
                     return new Response(
                         "This file has been removed.",
@@ -8920,11 +8913,10 @@ export default {
                 // ------------------------------------------
                 // PDLINK: GOFILE + PIXELDRAIN
                 // ------------------------------------------
-                const permission = await getAccountMirrorVisibility(record.user_id,env);
-                if (permission.failed || !permission.ownerFound || !permission.visibility[action] ||
-                    (action === "instant" && !permission.visibility.hubcloud)) {
-                    return new Response("This download server is disabled or unavailable.", {
-                        status:403,headers:{"Cache-Control":"no-store"}
+                if (controlledDownloadProvider(action)) {
+                    const {locked} = await getAccountMirrorVisibility(record.user_id,env);
+                    if (locked[action]) return new Response("This download server is disabled for this account.", {
+                        status:403,headers:{...corsHeaders,"Cache-Control":"no-store"}
                     });
                 }
 
@@ -9005,7 +8997,10 @@ export default {
                             env
                         );
 
-                        return verifiedDownloadRedirect(target);
+                        return Response.redirect(
+                            target,
+                            302
+                        );
 
                     } catch (error) {
 
@@ -9078,7 +9073,10 @@ export default {
                             env
                         );
 
-                        return verifiedDownloadRedirect(record.toxcloud_url);
+                        return Response.redirect(
+                            record.toxcloud_url,
+                            302
+                        );
 
                     } catch (error) {
 
@@ -9244,7 +9242,24 @@ export default {
                             env
                         );
 
-                        return verifiedDownloadRedirect(instantUrl);
+                        if (
+                            url.searchParams.get("mode") === "json"
+                        ) {
+                            return jsonResponse({
+                                status: "success",
+                                url: instantUrl
+                            });
+                        }
+
+                        // Redirect only; never proxy file bytes.
+                        return new Response(null, {
+                            status: 302,
+                            headers: {
+                                "Location": instantUrl,
+                                "Cache-Control": "no-store",
+                                "Referrer-Policy": "no-referrer"
+                            }
+                        });
 
                     } catch (error) {
                         console.error(
@@ -9333,7 +9348,10 @@ export default {
                         env
                     );
 
-                    return verifiedDownloadRedirect(hubcloudUrl);
+                    return Response.redirect(
+                        hubcloudUrl,
+                        302
+                    );
                 }
 
 
@@ -9376,7 +9394,10 @@ export default {
                         env
                     );
 
-                    return verifiedDownloadRedirect(gdflixUrl);
+                    return Response.redirect(
+                        gdflixUrl,
+                        302
+                    );
                 }
 
             } catch (error) {

@@ -1553,13 +1553,15 @@ function renderFile(data) {
         data.instant || {};
 
     if (
-        instant.ready
+        instant.ready &&
+        instant.links
     ) {
 
         backgroundReady = true;
         downloadReady = true;
 
-        instantLinks = true;
+        instantLinks =
+            instant.links;
     }
 }
 
@@ -1848,12 +1850,14 @@ async function checkDownloadStatus() {
 
         if (
             data.status === "success" &&
-            data.ready
+            data.ready &&
+            data.links
         ) {
 
             backgroundReady = true;
             downloadReady = true;
-            instantLinks = true;
+            instantLinks =
+                data.links;
 
             /*
              * If user already clicked while
