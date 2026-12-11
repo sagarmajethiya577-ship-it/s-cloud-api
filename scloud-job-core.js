@@ -23,10 +23,15 @@ const visitStates = new Set(["queued", "paused", "review", "safe_review"]);
 const isRealLink = value => typeof value === "string" &&
   value.length > 12 && value !== "Not Found" && /^https:\/\//i.test(value);
 const nowMs = () => Date.now();
-// Indefinite recovery with bounded frequency, not bounded total attempts.
+// Each file/provider has a finite background budget. Existing attempt counts
+// are deliberately retained so old exhausted jobs need no bulk migration.
+const MAX_BACKGROUND_ATTEMPTS = 6;
+const FIRST_EXTRACT_DELAY = 45000;
+const visitCooldown = provider => provider === 'extract' ? 15*60000 : 60*60000;
+const backgroundBudget = `attempts < ${MAX_BACKGROUND_ATTEMPTS}`;
 function retryDelay(attempts, kind) {
-  const delays = kind === 'extract' ? [1,2,5,10,20,30,60] :
-    kind === 'quota' || kind === 'rate_limit' ? [5,10,15,30,60] : [1,2,3,4,5];
+  const delays = kind === 'extract' ? [1.25,3,10,15,30,60] :
+    kind === 'quota' || kind === 'rate_limit' ? [5,15,30,60,180,360] : [1,5,15,30,60,180];
   return 60000 * delays[Math.min(delays.length - 1, Math.max(0, Number(attempts || 1) - 1))];
 }
 
@@ -132,13 +137,23 @@ async function markJob(env, fileId, provider, token, state, error = null, availa
 // Existing Main Worker handles the API keys and the canonical sync format.
 export async function executeScloudMirrorJob(fileId, provider, env, uploadPolicy, syncDownloadMetadata, options = {}) {
   if (!PROVIDERS.has(provider)) throw new Error("Unsupported job provider");
+  // The upload caller used to try extraction immediately after submission.
+  // The queued extraction owns the first 45-second deadline now.
+  if (provider === 'extract' && options.fastStart) return {state:'not_due'};
   const optional = optionalProvider(provider);
   // Cron can retry only durable failures; it cannot start untouched optional jobs.
   const token = crypto.randomUUID();
   const now = nowMs();
-  const allowedStates = optional && options.publicEntry
-    ? "state IN ('queued','paused','review','safe_review')"
-    : optional && !options.fastStart ? optionalRetryFilter : "state = 'queued'";
+  const visitorStates = "state IN ('queued','paused','review','safe_review')";
+  // Historical completed extraction rows may have a missing saved mirror.
+  // Only a visitor may recover such a row, and only while a link is missing.
+  const visitorClaim = provider === 'extract' ? `(${visitorStates} OR (state='done' AND EXISTS (
+    SELECT 1 FROM files f WHERE f.short_id=scloud_mirror_jobs.file_id
+    AND f.status='active' AND (COALESCE(f.hubcloud_url,'') IN ('','Not Found')
+      OR COALESCE(f.gdflix_url,'') IN ('','Not Found')))))` : visitorStates;
+  const allowedStates = options.publicEntry
+    ? visitorClaim
+    : `${optional && !options.fastStart ? optionalRetryFilter : "state = 'queued'"} AND ${backgroundBudget}`;
   const claim = await env.DB.prepare(`UPDATE scloud_mirror_jobs
     SET state = 'running', attempts = attempts + 1,
         lease_token = ?, lease_until = ?, updated_at = CURRENT_TIMESTAMP
@@ -154,8 +169,12 @@ export async function executeScloudMirrorJob(fileId, provider, env, uploadPolicy
   const onResponse = response => { providerRetryAfter = Math.max(providerRetryAfter,retryAfterDeadline(response)); };
   const requestOptions = () => ({signal:AbortSignal.timeout(options.fastStart || options.publicEntry ? 18000 : 45000),onResponse});
   const retryPlan = (attempts,kind,reason,minimum = retryDelay(attempts,kind)) => {
-    const next = Math.max(nowMs()+minimum,providerRetryAfter);
-    return {next,reason:reason+(providerRetryAfter>nowMs() ? RETRY_AFTER_MARKER : '')};
+    const exhausted = attempts >= MAX_BACKGROUND_ATTEMPTS;
+    const delay = exhausted
+      ? (kind === 'quota' || kind === 'rate_limit' ? Math.max(minimum,visitCooldown(provider)) : visitCooldown(provider))
+      : minimum;
+    const next = Math.max(nowMs()+delay,providerRetryAfter);
+    return {next,state:exhausted ? 'review' : 'queued',reason:reason+(providerRetryAfter>nowMs() ? RETRY_AFTER_MARKER : '')};
   };
   const beginOutbound = () => {
     sentAt = nowMs(); outboundStarted = true;
@@ -170,7 +189,7 @@ export async function executeScloudMirrorJob(fileId, provider, env, uploadPolicy
       return { state: "cancelled" };
     }
     if (options.publicEntry && (record.status !== 'active' || Number(record.sharing_enabled ?? 1) === 0)) {
-      await markJob(env,fileId,provider,token,'queued',claim.last_error,claim.available_at);
+      await markJob(env,fileId,provider,token,Number(claim.attempts)>=MAX_BACKGROUND_ATTEMPTS?'review':'queued',claim.last_error,claim.available_at);
       return {state:'not_public'};
     }
     // Drivetot/extract are independent of optional provider visibility.
@@ -234,9 +253,9 @@ export async function executeScloudMirrorJob(fileId, provider, env, uploadPolicy
           // Same source only; respect quota and rate limits via cooldown.
           const retry = retryPlan(attempts,kind,reason);
           const next = retry.next;
-          await markJob(env,fileId,provider,token,"queued",retry.reason,next);
-          console.info("[SCLOUD JOBS] Drivetot retry scheduled", {fileId,attempts,kind,http,next});
-          return {state:"retry_provider", next_run:next};
+          await markJob(env,fileId,provider,token,retry.state,retry.reason,next);
+          console.info("[SCLOUD JOBS] Drivetot failure", {fileId,attempts,kind,http,next,state:retry.state});
+          return {state:retry.state === "review" ? "review" : "retry_provider", next_run:next};
         }
         shareId = String(result.share_id);
         const write = await env.DB.prepare(`UPDATE files SET drivetot_url = ?
@@ -245,16 +264,18 @@ export async function executeScloudMirrorJob(fileId, provider, env, uploadPolicy
         ).bind(`https://drivetot.website/${shareId}`,fileId,fileId).run();
         didWrite = Number(write.meta?.changes||0)>0;
       }
-      const saved = await env.DB.prepare(`SELECT drivetot_url,status FROM files WHERE short_id=? LIMIT 1`).bind(fileId).first();
+      const saved = await env.DB.prepare(`SELECT drivetot_url,status,hubcloud_url,gdflix_url FROM files WHERE short_id=? LIMIT 1`).bind(fileId).first();
       if (!saved || saved.status === "deleted") {
         await markJob(env,fileId,provider,token,"cancelled");
         return {state:"cancelled"};
       }
       if (!isRealLink(saved.drivetot_url)) throw new Error("Drivetot accepted but link not saved");
       // Extraction is read-only and may be safely retried independently.
-      await env.DB.prepare(`INSERT OR IGNORE INTO scloud_mirror_jobs
-        (file_id, provider, state, available_at) VALUES (?, 'extract', 'queued', ?)`
-      ).bind(fileId,nowMs()).run();
+      if (!isRealLink(saved.hubcloud_url) || !isRealLink(saved.gdflix_url)) {
+        await env.DB.prepare(`INSERT OR IGNORE INTO scloud_mirror_jobs
+          (file_id, provider, state, available_at) VALUES (?, 'extract', 'queued', ?)`
+        ).bind(fileId,nowMs()+FIRST_EXTRACT_DELAY).run();
+      }
     } else if (provider === "extract") {
       if (isRealLink(record.hubcloud_url) && isRealLink(record.gdflix_url)) {
         await markJob(env,fileId,provider,token,"done");
@@ -268,7 +289,7 @@ export async function executeScloudMirrorJob(fileId, provider, env, uploadPolicy
         }
       }
       if (!shareId) throw new Error("Missing Drivetot share ID for read-only extraction");
-      const result = await extractLinksFromDrivetot(shareId, env, options.fastStart || options.publicEntry ? {waitMs:0,signal:AbortSignal.timeout(7000),onResponse} : {waitMs: Math.max(0, Math.min(15000, 15000 - (nowMs()-Number(claim.available_at||now)))), signal:AbortSignal.timeout(45000),onResponse});
+      const result = await extractLinksFromDrivetot(shareId, env, {waitMs:0,signal:AbortSignal.timeout(options.fastStart || options.publicEntry ? 7000 : 45000),onResponse});
       const hub = isRealLink(result?.hubcloud_url) ? result.hubcloud_url : null;
       const gd = isRealLink(result?.gdflix_url) ? result.gdflix_url : null;
       // Avoid a write (and metadata sync) if no new usable mirror was found.
@@ -291,13 +312,13 @@ export async function executeScloudMirrorJob(fileId, provider, env, uploadPolicy
       if (!isRealLink(check?.hubcloud_url) || !isRealLink(check?.gdflix_url)) {
         // Avoid 2nd Drivetot upload; only repeat read-only page scraping.
         const attempts = Number(claim.attempts||1);
-        const retry = retryPlan(attempts,"extract","Waiting for Drivetot mirrors",options.fastStart ? 15000 : retryDelay(attempts,"extract"));
-        await markJob(env,fileId,provider,token,"queued",retry.reason,retry.next);
+        const retry = retryPlan(attempts,"extract","Waiting for Drivetot mirrors");
+        await markJob(env,fileId,provider,token,retry.state,retry.reason,retry.next);
         if (didWrite) {
           const fresh = await env.DB.prepare(`SELECT * FROM files WHERE short_id = ? LIMIT 1`).bind(fileId).first();
           if (fresh) await syncDownloadMetadata(fresh,env);
         }
-        return { state:"retry_scrape", next_run:retry.next, changed:didWrite };
+        return { state:retry.state === "review" ? "review" : "retry_scrape", next_run:retry.next, changed:didWrite };
       }
     }
 
@@ -317,9 +338,9 @@ export async function executeScloudMirrorJob(fileId, provider, env, uploadPolicy
     const attempts = Number(claim.attempts || 1);
     const retry = retryPlan(attempts,kind,reason);
     const next = retry.next;
-    await markJob(env,fileId,provider,token,"queued",retry.reason,next);
-    console.warn("[SCLOUD JOBS] automatic retry scheduled", {fileId,provider,attempts,kind,next,dispatch});
-    return { state:provider === "extract" ? "retry_scrape" : "retry_provider", next_run:next };
+    await markJob(env,fileId,provider,token,retry.state,retry.reason,next);
+    console.warn("[SCLOUD JOBS] provider failure", {fileId,provider,attempts,kind,next,dispatch,state:retry.state});
+    return { state:retry.state === "review" ? "review" : provider === "extract" ? "retry_scrape" : "retry_provider", next_run:next };
   }
 }
 
@@ -335,7 +356,7 @@ export async function healScloudMirrorJobs(fileId, env, uploadPolicy, syncDownlo
   const now = nowMs();
   const hasDrivetot = isRealLink(record.drivetot_url);
   const needsExtract = hasDrivetot && (!isRealLink(record.hubcloud_url) || !isRealLink(record.gdflix_url));
-  if (needsExtract && !jobs.has('extract')) {
+  if (needsExtract && !jobs.has('extract') && jobs.get('drivetot')?.state !== 'running') {
     await env.DB.prepare(`INSERT OR IGNORE INTO scloud_mirror_jobs(file_id,provider,state,available_at) VALUES (?,'extract','queued',?)`).bind(fileId,now).run();
     jobs.set('extract',{state:'queued',available_at:now});
   }
@@ -346,7 +367,7 @@ export async function healScloudMirrorJobs(fileId, env, uploadPolicy, syncDownlo
   if (!record.toxcloud_url) wanted.push('toxcloud');
   let chosen = wanted.filter(p=>{
     const job = jobs.get(p);
-    return job && (optionalProvider(p) ? visitStates.has(job.state) : job.state==='queued') && Number(job.available_at)<=now;
+    return job && (visitStates.has(job.state) || (p==='extract' && job.state==='done')) && Number(job.available_at)<=now;
   });
   if (chosen.some(optionalProvider)) {
     // Avoid taking leases or writing rows on every visit while a mirror is OFF.
@@ -355,14 +376,9 @@ export async function healScloudMirrorJobs(fileId, env, uploadPolicy, syncDownlo
   }
   if (!chosen.length) return;
   // The atomic claim and policy recheck in the executor remain authoritative.
-  const results = await Promise.allSettled(chosen.slice(0,3).map(async provider=>{
-    const started = nowMs();
-    const result = await executeScloudMirrorJob(fileId,provider,env,uploadPolicy,syncDownloadMetadata,{publicEntry:true});
-    if (provider==='drivetot' && result.state==='done' && nowMs()-started<8000) {
-      await executeScloudMirrorJob(fileId,'extract',env,uploadPolicy,syncDownloadMetadata,{publicEntry:true});
-    }
-    return result;
-  }));
+  const results = await Promise.allSettled(chosen.slice(0,3).map(provider=>
+    executeScloudMirrorJob(fileId,provider,env,uploadPolicy,syncDownloadMetadata,{publicEntry:true})
+  ));
   for (const result of results) if (result.status === 'rejected') console.error('[SCLOUD HEAL] Job failed:',result.reason?.message || 'unknown');
 }
 
@@ -371,37 +387,20 @@ export async function healScloudMirrorJobs(fileId, env, uploadPolicy, syncDownlo
 export async function reconcileScloudJobs(env, uploadPolicy, {maintenance=false} = {}) {
   await ensureScloudJobTables(env);
   const now = nowMs();
-  await env.DB.prepare(`UPDATE scloud_mirror_jobs SET state='queued',
+  // A crashed last attempt is also exhausted; never revive it in Cron.
+  // Keep existing error information for extraction. Optional lease recovery
+  // still uses the recognized durable failure marker for non-exhausted jobs.
+  await env.DB.prepare(`UPDATE scloud_mirror_jobs
+    SET state=CASE WHEN attempts>=${MAX_BACKGROUND_ATTEMPTS} THEN 'review' ELSE 'queued' END,
     last_error=CASE WHEN provider='extract' THEN last_error ELSE 'Lease expired; automatic retry scheduled' END,
     lease_token=NULL,lease_until=NULL,
-    available_at=CASE WHEN provider='extract' THEN ? ELSE ? END, updated_at=CURRENT_TIMESTAMP
-    WHERE state='running' AND lease_until < ?`).bind(now,now+300000,now).run();
+    available_at=CASE WHEN attempts>=${MAX_BACKGROUND_ATTEMPTS} THEN
+      MAX(available_at, CASE WHEN provider='extract' THEN ? ELSE ? END)
+      ELSE MAX(available_at, ?) END, updated_at=CURRENT_TIMESTAMP
+    WHERE state='running' AND lease_until < ?`).bind(now+visitCooldown('extract'),now+visitCooldown('drivetot'),now+300000,now).run();
   if (!maintenance) return {maintenance:false,cleanup_enabled:false};
-  // Paused optional mirrors are never reactivated by maintenance.
-  // Legacy review recovery remains automatic only for Drivetot.
-  await env.DB.prepare(`UPDATE scloud_mirror_jobs SET state='queued',available_at=?,updated_at=CURRENT_TIMESTAMP
-    WHERE (file_id,provider) IN (SELECT j.file_id,j.provider FROM scloud_mirror_jobs j
-      JOIN files f ON f.short_id=j.file_id WHERE j.state IN ('review','safe_review') AND j.provider='drivetot'
-      AND j.available_at<=?
-      AND j.updated_at<=datetime('now','-5 minutes')
-      AND COALESCE(f.status,'')<>'deleted' ORDER BY j.updated_at LIMIT 20)
-    AND state IN ('review','safe_review')`).bind(now,now).run();
-  // Existing saved Drivetot links can be recovered by read-only extraction.
-  // Never submit again merely because a mirror URL is missing.
-  await env.DB.prepare(`INSERT OR IGNORE INTO scloud_mirror_jobs(file_id,provider,state,available_at)
-    SELECT j.file_id,'extract','queued',? FROM scloud_mirror_jobs j JOIN files f ON f.short_id=j.file_id
-    WHERE j.provider='drivetot' AND j.state IN ('done','review','safe_review','queued') AND COALESCE(f.status,'')<>'deleted'
-      AND f.drivetot_url LIKE 'https://drivetot.website/%'
-      AND (COALESCE(f.hubcloud_url,'') IN ('','Not Found') OR COALESCE(f.gdflix_url,'') IN ('','Not Found'))
-      AND NOT EXISTS (SELECT 1 FROM scloud_mirror_jobs e WHERE e.file_id=j.file_id AND e.provider='extract')
-    LIMIT 20`).bind(now).run();
-  await env.DB.prepare(`UPDATE scloud_mirror_jobs SET state='queued',available_at=?,updated_at=CURRENT_TIMESTAMP
-    WHERE (file_id,provider) IN (SELECT j.file_id,j.provider FROM scloud_mirror_jobs j
-      JOIN files f ON f.short_id=j.file_id WHERE j.provider='extract' AND j.state IN ('review','safe_review','done')
-      AND j.updated_at<=datetime('now','-5 minutes') AND j.available_at<=? AND COALESCE(f.status,'')<>'deleted'
-      AND f.drivetot_url LIKE 'https://drivetot.website/%'
-      AND (COALESCE(f.hubcloud_url,'') IN ('','Not Found') OR COALESCE(f.gdflix_url,'') IN ('','Not Found'))
-      ORDER BY j.updated_at LIMIT 20) AND state IN ('review','safe_review','done')`).bind(now,now).run();
+  // Missing extraction rows for historical files are created only on a visit.
+  // Never requeue exhausted, done or review jobs in hourly maintenance.
 
   // No automatic deletion without explicit opt-in. Never delete merely
   // because files.copy returned: both HubCloud and GDFlix must be resolved.

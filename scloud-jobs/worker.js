@@ -2,6 +2,7 @@
 // Provider OAuth/API credentials stay on the existing Main Worker.
 // Cloudflare bindings: DB (same D1 as dashboard), MAIN (service: dashboard),
 // JOB_WORKER_SECRET (same 32+ character secret on both workers).
+const MAX_BACKGROUND_ATTEMPTS = 6;
 const INTERNAL = "https://scloud-job-service.invalid/__scloud_jobs";
 // Keep this predicate identical to the atomic claim and partial index in Main.
 const optionalRetryFilter = `provider IN ('pdlink','toxcloud') AND state='queued' AND attempts > 0
@@ -42,9 +43,9 @@ async function tick(env, scheduledTime) {
     const batchSize=Math.max(3,Math.min(36,Number.parseInt(env.SCLOUD_JOB_BATCH_SIZE||'18',10)||18));
     const concurrency=Math.max(1,Math.min(4,Number.parseInt(env.SCLOUD_JOB_CONCURRENCY||'3',10)||3));
     const now=Date.now();
-    const due=await env.DB.prepare(`SELECT file_id,provider FROM scloud_mirror_jobs WHERE state='queued' AND available_at<=? AND provider='drivetot' ORDER BY available_at ASC LIMIT ?`).bind(now,batchSize).all();
-    const extraction=await env.DB.prepare(`SELECT file_id,provider FROM scloud_mirror_jobs WHERE state='queued' AND available_at<=? AND provider='extract' ORDER BY available_at ASC LIMIT 12`).bind(now).all();
-    const optionalRetries=await env.DB.prepare(`SELECT file_id,provider FROM scloud_mirror_jobs INDEXED BY idx_scloud_optional_retry_due WHERE ${optionalRetryFilter} AND available_at<=? ORDER BY available_at ASC LIMIT 3`).bind(now).all();
+    const due=await env.DB.prepare(`SELECT file_id,provider FROM scloud_mirror_jobs WHERE state='queued' AND attempts<${MAX_BACKGROUND_ATTEMPTS} AND available_at<=? AND provider='drivetot' ORDER BY available_at ASC LIMIT ?`).bind(now,batchSize).all();
+    const extraction=await env.DB.prepare(`SELECT file_id,provider FROM scloud_mirror_jobs WHERE state='queued' AND attempts<${MAX_BACKGROUND_ATTEMPTS} AND available_at<=? AND provider='extract' ORDER BY available_at ASC LIMIT 12`).bind(now).all();
+    const optionalRetries=await env.DB.prepare(`SELECT file_id,provider FROM scloud_mirror_jobs INDEXED BY idx_scloud_optional_retry_due WHERE ${optionalRetryFilter} AND attempts<${MAX_BACKGROUND_ATTEMPTS} AND available_at<=? ORDER BY available_at ASC LIMIT 3`).bind(now).all();
     const providerResults=[];
     async function runRows(rows, width) {
         for(let i=0;i<rows.length;i+=width) {
@@ -59,8 +60,16 @@ async function tick(env, scheduledTime) {
     // Direct-source mode must NEVER delete an original user's Drive file.
     // Legacy cleanup records stay queued, but this scheduler never dispatches
     // Drive deletion, including for old files copied before the switch.
+    const outcomes = {};
+    for (const result of providerResults) {
+        const state = result.status === 'fulfilled' ? (result.value?.state || 'unknown') : 'error';
+        outcomes[state] = (outcomes[state] || 0) + 1;
+    }
     console.log("[SCLOUD CRON] cycle", {
-        providers: providerResults.length, cleanup: 0
+        scheduledTime,
+        selected: {drivetot: (due.results || []).length, extract: (extraction.results || []).length,
+            optional: (optionalRetries.results || []).length},
+        providers: providerResults.length, outcomes, cleanup: 0
     });
 }
 
