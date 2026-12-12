@@ -27,6 +27,7 @@ import { renderApiHtml } from "./api-render.js";
 import { renderAdminHtml } from "./admin-render.js";
 import { renderWithdrawHtml } from "./withdraw-render.js";
 import { createWithdrawal, rejectWithdrawal, isWithdrawalConflict } from "./withdrawal-transactions.js";
+import { newDownloadBrowser, downloadBrowserCookie, readDownloadTicket, hasDownloadBrowser, isDownloadNavigation, downloadSecurityError, privateDownloadRedirect, downloadRateAllowed } from "./download-protection.js";
 
 
 // ==================================================
@@ -168,13 +169,12 @@ async function syncDownloadMetadata(record, env, selectedTargets = null) {
         shared_by: sharedByName || null,
         shared_by_url: sharedByUrl || null,
         mirror_visibility: mirrorVisibility,
-        drive_url: record.drive_url || null,
-        hubcloud_url: record.hubcloud_url || null,
-        gdflix_url: record.gdflix_url || null,
-        drivetot_url: record.drivetot_url || null,
-        pdlink_share_id: record.pdlink_share_id || null,
-        toxcloud_url: record.toxcloud_url || null,
-        fast_links: record.fast_links || null,
+        // Replica UI needs availability, not the private provider URLs.
+        hubcloud_url: record.hubcloud_url && record.hubcloud_url !== "Not Found" ? true : null,
+        gdflix_url: record.gdflix_url && record.gdflix_url !== "Not Found" ? true : null,
+        pdlink_share_id: record.pdlink_share_id ? true : null,
+        toxcloud_url: record.toxcloud_url && record.toxcloud_url !== "Not Found" ? true : null,
+        fast_links: hasValidFastLinks(record, Date.now()) ? {ready:true} : null,
         fast_links_expires_at: record.fast_links_expires_at || null,
         updated_at: record.updated_at || record.last_updated || null
     };
@@ -8046,27 +8046,7 @@ export default {
                 const currentTime =
                     Date.now();
 
-                let instantReady = false;
-                let cachedLinks = null;
-
-                if (
-                    hasValidFastLinks(
-                        record,
-                        currentTime
-                    )
-                ) {
-                    instantReady = true;
-
-                    try {
-                        cachedLinks =
-                            JSON.parse(
-                                record.fast_links
-                            );
-                    } catch (error) {
-                        instantReady = false;
-                        cachedLinks = null;
-                    }
-                }
+                const instantReady = hasValidFastLinks(record, currentTime);
 
                 // Start preparation in background.
                 // Page request does NOT wait for GDFlix.
@@ -8303,6 +8283,7 @@ export default {
 
                 const fileResponseHeaders = new Headers({
                     "Content-Type": "application/json",
+                    "Cache-Control": "no-store",
                     ...corsHeaders
                 });
                 return new Response(
@@ -8380,8 +8361,7 @@ export default {
                             ready:
                                 instantReady,
 
-                            links:
-                                cachedLinks
+                            links: null
                         }
                     }),
                     {
@@ -8415,7 +8395,14 @@ export default {
         // PUBLIC DOWNLOAD PAGE
         // ==================================================
 
+        if (url.pathname === "/download.html" && request.method === "GET") {
+            const id = url.searchParams.get("file") || url.searchParams.get("id") || "";
+            if (!/^[A-Za-z0-9_-]{1,100}$/.test(id)) return downloadSecurityError("Invalid download link.",400);
+            return privateDownloadRedirect(`${canonicalPublicOrigin}/d/${encodeURIComponent(id)}`);
+        }
         if (url.pathname.startsWith("/d/") && request.method === "GET") {
+  if (url.origin !== canonicalPublicOrigin) return privateDownloadRedirect(canonicalPublicOrigin + url.pathname);
+  if (!await downloadRateAllowed(request,env,"entry")) return downloadSecurityError("Too many download requests. Please try again shortly.",429);
   let fileId = "";
   try {
     fileId = decodeURIComponent(url.pathname.slice("/d/".length).split("/")[0]);
@@ -8615,8 +8602,8 @@ export default {
   }
   ctx.waitUntil(prepareFastLinks(fileId, env));
   const expires = Math.floor(Date.now() / 1000) + 600;
-  const accessBytes = crypto.getRandomValues(new Uint8Array(24));
-  const accessNonce = Array.from(accessBytes).map(b => b.toString(16).padStart(2,"0")).join("");
+  const browser = await newDownloadBrowser();
+  const accessNonce = browser.nonce;
   const encoder = new TextEncoder();
   const key = await crypto.subtle.importKey("raw", encoder.encode(selected.signSecret),
     {name:"HMAC",hash:"SHA-256"},false,["sign"]);
@@ -8632,8 +8619,10 @@ export default {
     `&token=${signatureHex}`;
   const redirectHeaders = new Headers({
     "Location": downloadWorkerUrl,
-    "Cache-Control": "no-store"
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer"
   });
+  redirectHeaders.append("Set-Cookie", downloadBrowserCookie(accessNonce, browser.secret));
 
   if (shouldSetVisitorCookie) {
     redirectHeaders.append(
@@ -8746,32 +8735,13 @@ export default {
                 const currentTime =
                     Date.now();
 
-                let ready = false;
-                let links = null;
-
-                if (
-                    hasValidFastLinks(
-                        record,
-                        currentTime
-                    )
-                ) {
-                    try {
-                        links = JSON.parse(
-                            record.fast_links
-                        );
-
-                        ready = true;
-                    } catch (error) {
-                        ready = false;
-                        links = null;
-                    }
-                }
+                const ready = hasValidFastLinks(record, currentTime);
 
                 return new Response(
                     JSON.stringify({
                         status: "success",
                         ready,
-                        links,
+                        links: null,
                         mirrors: {
                             hubcloud:
                                 !!record.hubcloud_url &&
@@ -8830,9 +8800,10 @@ export default {
         // ==================================================
 
         if (
-            url.pathname.startsWith("/go/") &&
-            request.method === "GET"
+            url.pathname.startsWith("/go/")
         ) {
+            if (request.method !== "GET") return downloadSecurityError("Method not allowed.",405);
+            if (url.origin !== canonicalPublicOrigin || !isDownloadNavigation(request)) return downloadSecurityError("Reopen the original S-Cloud download page.");
             const parts =
                 url.pathname
                     .split("/")
@@ -8864,6 +8835,16 @@ export default {
                 );
             }
 
+            if (parts.length !== 3 || !/^[A-Za-z0-9_-]{1,100}$/.test(shortId)) return downloadSecurityError("Invalid download link.",400);
+            if (!await downloadRateAllowed(request,env,"click")) return downloadSecurityError("Too many download requests. Please try again shortly.",429);
+            const token = url.searchParams.get("ticket") || "";
+            let grant = null;
+            for (const target of getDownloadTargets(env)) {
+                grant = await readDownloadTicket(target.signSecret,token,shortId,action);
+                if (grant) break;
+            }
+            if (!grant || !await hasDownloadBrowser(request,grant.n)) return downloadSecurityError("Download session expired or invalid. Reopen the original S-Cloud link.");
+            if (url.searchParams.has("mode")) return downloadSecurityError("Unsupported download mode.",400);
             try {
                 const record =
                     await env.DB
@@ -8871,13 +8852,9 @@ export default {
                             `SELECT *
                              FROM files
                              WHERE short_id = ?
-                                OR id = ?
                              LIMIT 1`
                         )
-                        .bind(
-                            shortId,
-                            shortId
-                        )
+                        .bind(shortId)
                         .first();
 
                 if (!record) {
@@ -8913,11 +8890,11 @@ export default {
                 // ------------------------------------------
                 // PDLINK: GOFILE + PIXELDRAIN
                 // ------------------------------------------
-                if (controlledDownloadProvider(action)) {
-                    const {locked} = await getAccountMirrorVisibility(record.user_id,env);
-                    if (locked[action]) return new Response("This download server is disabled for this account.", {
-                        status:403,headers:{...corsHeaders,"Cache-Control":"no-store"}
-                    });
+                const permission = await getAccountMirrorVisibility(record.user_id,env);
+                if (permission.failed) return downloadSecurityError("Download temporarily unavailable.",503);
+                if (!permission.ownerFound || record.status !== "active" || !permission.visibility[action] ||
+                    (action === "instant" && !permission.visibility.hubcloud)) {
+                    return downloadSecurityError("This download server is disabled for this account.");
                 }
 
 
@@ -8997,10 +8974,7 @@ export default {
                             env
                         );
 
-                        return Response.redirect(
-                            target,
-                            302
-                        );
+                        return privateDownloadRedirect(target);
 
                     } catch (error) {
 
@@ -9073,10 +9047,7 @@ export default {
                             env
                         );
 
-                        return Response.redirect(
-                            record.toxcloud_url,
-                            302
-                        );
+                        return privateDownloadRedirect(record.toxcloud_url);
 
                     } catch (error) {
 
@@ -9242,15 +9213,6 @@ export default {
                             env
                         );
 
-                        if (
-                            url.searchParams.get("mode") === "json"
-                        ) {
-                            return jsonResponse({
-                                status: "success",
-                                url: instantUrl
-                            });
-                        }
-
                         // Redirect only; never proxy file bytes.
                         return new Response(null, {
                             status: 302,
@@ -9348,10 +9310,7 @@ export default {
                         env
                     );
 
-                    return Response.redirect(
-                        hubcloudUrl,
-                        302
-                    );
+                    return privateDownloadRedirect(hubcloudUrl);
                 }
 
 
@@ -9394,10 +9353,7 @@ export default {
                         env
                     );
 
-                    return Response.redirect(
-                        gdflixUrl,
-                        302
-                    );
+                    return privateDownloadRedirect(gdflixUrl);
                 }
 
             } catch (error) {
