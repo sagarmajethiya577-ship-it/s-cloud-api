@@ -6756,9 +6756,11 @@ export default {
                 // Durable mirror and cleanup jobs live in this SAME D1 database.
                 await ensureScloudJobTables(env);
 
-                const existingSourceReply = async () => {
+                let resumeDirect=null;
+                const existingSourceReply = async (allowResume=true) => {
                     const previous = await env.DB.prepare(`
-                        SELECT s.state AS source_state,
+                        SELECT s.state AS source_state,s.updated_at AS stamp,
+                               MAX(0,CAST(strftime('%s','now') AS INTEGER)-CAST(strftime('%s',s.updated_at) AS INTEGER)) AS age_sec,
                                s.file_short_id, s.copied_drive_id,
                                f.short_id AS existing_short_id,
                                f.file_name, f.file_size,
@@ -6819,20 +6821,32 @@ export default {
                         return null;
                     }
 
+                    const candidate=directSourceMode && previous.source_state==='processing'
+                        && previous.copied_drive_id==null && /^[A-Za-z0-9_-]{6,128}$/.test(previous.file_short_id||'');
+                    if(candidate && allowResume && previous.age_sec>=600){
+                        resumeDirect={id:previous.file_short_id,stamp:previous.stamp};
+                        return null;
+                    }
+                    const wait=candidate && previous.age_sec!=null && previous.age_sec<600;
+                    let pendingName;
+                    if(allowResume && directSourceMode && url.pathname==='/api/upload'){
+                        try{
+                            const account=await selectDriveMetadataAccount(sourceFileId,env);
+                            pendingName=account?.metadata?.name;
+                        }catch{} // Retain the 409 if Drive is temporarily unavailable.
+                    }
                     return jsonResponse({
-                        status: "processing",
-                        code: "UPLOAD_IN_PROGRESS",
-                        message: previous.copied_drive_id
-                            ? "This Drive file was already copied; its upload needs completion or review."
-                            : "This Drive file is already being processed. Try again once its upload finishes."
-                    }, 409);
+                        status:'processing',code:'UPLOAD_IN_PROGRESS',file_name:pendingName,
+                        message:wait ? 'Registration pending. Retry in '+Math.ceil((600-previous.age_sec)/60)+' min.'
+                            : 'Registration incomplete. Contact support before retrying.'
+                    },409);
                 };
 
                 const existingBeforeMetadata = await existingSourceReply();
                 if (existingBeforeMetadata) return existingBeforeMetadata;
                 // Quick quota check before the Drive API call. The atomic reservation below remains authoritative.
                 const earlyLimit=await env.DB.prepare(`SELECT NULLIF(COALESCE((SELECT COALESCE(daily_limit,-1) FROM user_upload_limits WHERE user_id=?),20),-1) AS daily_limit, COALESCE((SELECT uploads_count FROM user_daily_upload_usage WHERE user_id=? AND usage_date=?),0) AS uploads_today`).bind(currentUser.id,currentUser.id,uploadUsageDate).first();
-                if(earlyLimit?.daily_limit!=null && Number(earlyLimit.uploads_today)>=Number(earlyLimit.daily_limit)) return jsonResponse({status:'error',code:'DAILY_UPLOAD_LIMIT',message:`Daily upload limit reached (${earlyLimit.uploads_today}/${earlyLimit.daily_limit}). Try again after the daily reset.`,daily_limit:Number(earlyLimit.daily_limit),uploads_today:Number(earlyLimit.uploads_today)},429);
+                if(!resumeDirect && earlyLimit?.daily_limit!=null && Number(earlyLimit.uploads_today)>=Number(earlyLimit.daily_limit)) return jsonResponse({status:'error',code:'DAILY_UPLOAD_LIMIT',message:`Daily upload limit reached (${earlyLimit.uploads_today}/${earlyLimit.daily_limit}). Try again after the daily reset.`,daily_limit:Number(earlyLimit.daily_limit),uploads_today:Number(earlyLimit.uploads_today)},429);
 
 
                 // Use the same numbered OAuth account for source metadata
@@ -6996,6 +7010,72 @@ export default {
                 }
 
 
+                let scloudFileId=sourceFileId, scloudDriveUrl=cleanUrl;
+                let shortId=directSourceMode?(resumeDirect?.id||generateFileId()):null;
+                let short_link=directSourceMode?canonicalPublicOrigin+'/d/'+shortId:null;
+                let registrationPolicy;
+                if (directSourceMode) {
+                    const owner=currentUser.id;
+                    registrationPolicy=await getMirrorUploadPolicy(owner,env);
+                    const policy=registrationPolicy;
+                    const at=Date.now();
+                    // A reserved ID in the old direct flow comes AFTER daily quota.
+                    // Never take over a Drive copy or an unassigned/active claim.
+                    const claim=resumeDirect ? env.DB.prepare(`
+                        UPDATE scloud_upload_sources SET state='ready', updated_at=CURRENT_TIMESTAMP
+                        WHERE user_id=? AND source_hash=? AND file_short_id=? AND updated_at=?
+                          AND state='processing' AND copied_drive_id IS NULL
+                          AND updated_at <= datetime('now','-10 minutes')
+                          AND NOT EXISTS(SELECT 1 FROM files WHERE id=? OR short_id=?)
+                          AND NOT EXISTS(SELECT 1 FROM files WHERE user_id=? AND drive_url=?)
+                          AND NOT EXISTS(SELECT 1 FROM scloud_drive_copy_registry WHERE user_id=? AND source_hash=?)
+                          AND NOT EXISTS(SELECT 1 FROM scloud_mirror_jobs WHERE file_id=?)
+                    `).bind(owner,sourceUploadHash,shortId,resumeDirect.stamp,shortId,shortId,owner,scloudDriveUrl,owner,sourceUploadHash,shortId)
+                    : env.DB.prepare(`
+                        INSERT INTO scloud_upload_sources(user_id,source_hash,state,file_short_id)
+                        SELECT ?,?,'ready',? WHERE
+                          COALESCE((SELECT COALESCE(daily_limit,-1) FROM user_upload_limits WHERE user_id=?),20)=-1
+                          OR COALESCE((SELECT uploads_count FROM user_daily_upload_usage WHERE user_id=? AND usage_date=?),0)
+                             < COALESCE((SELECT daily_limit FROM user_upload_limits WHERE user_id=?),20)
+                    `).bind(owner,sourceUploadHash,shortId,owner,owner,uploadUsageDate,owner);
+                    // No partial registration. Each subsequent write requires this
+                    // exact ready source. A concurrent winner causes a unique-key
+                    // conflict, then the owner-scoped lookup returns its link.
+                    const guard=`EXISTS(SELECT 1 FROM scloud_upload_sources
+                        WHERE user_id=? AND source_hash=? AND file_short_id=? AND state='ready')`;
+                    const keys=[owner,sourceUploadHash,shortId];
+                    const statements=[claim,env.DB.prepare(`
+                        INSERT INTO files(id,short_id,user_id,file_name,file_size,mime_type,drive_url,last_updated,status)
+                        SELECT ?,?,?,?,?,?,?,?,'active' WHERE ${guard}
+                    `).bind(shortId,shortId,owner,actualFileName,exactFileSize,actualMimeType,scloudDriveUrl,at,...keys)];
+                    if(!resumeDirect)statements.push(env.DB.prepare(`
+                        INSERT INTO user_daily_upload_usage(user_id,usage_date,uploads_count)
+                        SELECT ?,?,1 WHERE ${guard}
+                        ON CONFLICT(user_id,usage_date) DO UPDATE SET uploads_count=uploads_count+1
+                    `).bind(owner,uploadUsageDate,...keys));
+                    for(const provider of ['pdlink','toxcloud','drivetot']){
+                        statements.push(env.DB.prepare(`
+                            INSERT INTO scloud_mirror_jobs(file_id,provider,state,available_at)
+                            SELECT ?,?,?,? WHERE ${guard}
+                        `).bind(shortId,provider,provider==='drivetot'||policy?.[provider]?'queued':'paused',at,...keys));
+                    }
+                    let batch;
+                    try{batch=await env.DB.batch(statements)}
+                    catch(err){
+                        const duplicate=await existingSourceReply(false);
+                        if(duplicate && duplicate.status===200)return duplicate;
+                        console.error('[Direct registration]',err?.name,shortId);
+                        return jsonResponse({status:'error',code:'REGISTER_FAILED',file_name:actualFileName,
+                            message:'Registration failed. Retry later.'},503);
+                    }
+                    if(Number(batch[0]?.meta?.changes)!==1){
+                        const conflict=await existingSourceReply(false);
+                        if(conflict)return conflict;
+                        if(resumeDirect)return jsonResponse({status:'error',message:'Upload changed. Retry.'},409);
+                        return jsonResponse({status:'error',code:'DAILY_UPLOAD_LIMIT',file_name:actualFileName,
+                            message:'Daily upload limit reached.'},429);
+                    }
+                } else {
                 // Atomically claim (user, original Drive file) BEFORE
                 // daily quota or the external Google files.copy call.
                 // Simultaneous requests cannot both acquire the claim.
@@ -7065,7 +7145,7 @@ export default {
                 // Direct-source mode sends the ORIGINAL Google Drive ID to
                 // provider APIs. No Google files.copy and no S-Cloud Drive write.
                 // Providers may still fail if the file is private/inaccessible.
-                let scloudFileId = sourceFileId;
+                scloudFileId = sourceFileId;
                 let scloudResult = null;
                 if (directSourceMode) {
                     console.log("[UPLOAD] Direct source selected; files.copy skipped");
@@ -7139,7 +7219,7 @@ export default {
                 // CREATE S-CLOUD DRIVE URL
                 // --------------------------------------
 
-                const scloudDriveUrl =
+                scloudDriveUrl =
                     `https://drive.google.com/file/d/${scloudFileId}/view`;
 
 
@@ -7163,8 +7243,7 @@ export default {
                 // CREATE SHORT ID
                 // --------------------------------------
 
-                const shortId =
-                    generateFileId();
+                shortId = generateFileId();
 
 
                 const currentTime =
@@ -7196,7 +7275,7 @@ export default {
                     throw new Error("S-Cloud record reservation failed; manual review required.");
                 }
 
-                const short_link =
+                short_link =
                     `${canonicalPublicOrigin}/d/${shortId}`;
 
 
@@ -7210,7 +7289,7 @@ export default {
                 // --------------------------------------
 
                 const jobsEnabled = String(env.SCLOUD_JOBS_ENABLED || "false").toLowerCase() === "true";
-                const registrationPolicy = jobsEnabled ? await getMirrorUploadPolicy(currentUser.id, env) : null;
+                registrationPolicy = jobsEnabled ? await getMirrorUploadPolicy(currentUser.id, env) : null;
                 await env.DB.batch([
                     env.DB.prepare(
                         `INSERT INTO files
@@ -7261,6 +7340,7 @@ export default {
                         claimFinishError?.message || claimFinishError);
                 }
 
+                }
                 // --------------------------------------
                 // INITIAL DOWNLOAD WORKER SYNC
                 //

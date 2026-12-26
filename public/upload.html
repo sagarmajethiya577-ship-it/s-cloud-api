@@ -451,9 +451,16 @@
 
         <!-- Header -->
         <div class="mb-6">
-            <h1 class="text-2xl font-bold text-white tracking-wide mb-1">
-                Upload File
-            </h1>
+            <div class="flex items-center gap-3 mb-1">
+                <div class="w-10 h-10 rounded-lg bg-emerald-500/10 flex items-center justify-center border border-emerald-500/20" aria-hidden="true">
+                    <svg class="w-6 h-6 text-emerald-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                              d="M12 16V3m-5 5 5-5 5 5M4 14v4a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-4"/>
+                    </svg>
+                </div>
+                <h1 class="text-2xl font-bold text-white tracking-wide">Upload File</h1>
+            </div>
+            <p class="text-gray-400 text-sm">Paste Google Drive links or a folder link to upload files.</p>
         </div>
 
 
@@ -759,11 +766,11 @@
                     <svg class="w-5 h-5 text-gray-500 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z"></path>
                     </svg>
-                    <span data-file-name class="text-sm text-gray-300 font-medium truncate max-w-[200px] md:max-w-xs">
+                    <span data-file-name class="text-sm text-gray-300 font-medium break-all min-w-0">
                         ${escapeHtml(fileName || "Fetching file details...")}
                     </span>
                 </div>
-                <div data-status class="flex items-center gap-2 text-xs text-cyan-400 font-medium shrink-0">
+                <div data-status class="flex items-center gap-2 text-xs text-cyan-400 font-medium md:max-w-xs">
                     <div class="spinner"></div>
                     Processing
                 </div>
@@ -825,6 +832,14 @@
                 if(box) {box.classList.remove('hidden'); box.textContent=d.daily_limit==null?'Daily uploads: '+d.uploads_today+' • Unlimited':d.remaining===0?'Daily upload limit reached ('+d.uploads_today+'/'+d.daily_limit+'). Resets at 00:00 UTC.':'Daily uploads: '+d.uploads_today+'/'+d.daily_limit+' • '+d.remaining+' remaining';}
             } catch(e) { console.warn('Upload limits unavailable'); }
         }
+        function uploadRowName(row,url,name){
+            const el=row.querySelector('[data-file-name]');
+            if(!el)return;
+            const id=String(url).match(/(?:file\/d\/|[?&]id=)([A-Za-z0-9_-]+)/)?.[1];
+            if(name || el.textContent.trim()==='Fetching file details...'){
+                el.title=el.textContent=name || (id?'Drive ID · '+id:'File name unavailable');
+            }
+        }
         async function uploadOne(driveUrl, row) {
             try {
                 const response = await fetch("/api/upload", {
@@ -846,6 +861,7 @@
                     return false;
                 }
 
+                uploadRowName(row,driveUrl,data?.data?.file_name||data?.file_name);
                 if (data?.code==='DAILY_UPLOAD_LIMIT') {
                     v4QuotaReached=true;
                     const status=row.querySelector('[data-status]'); status.textContent='Daily upload limit reached'; status.classList.remove('text-cyan-400'); status.classList.add('text-amber-400');
@@ -853,14 +869,15 @@
                 }
                 if (response.status === 409 && data?.code === "UPLOAD_IN_PROGRESS") {
                     const status = row.querySelector("[data-status]");
-                    status.innerHTML = `<span class="text-amber-400">Already processing</span>`;
+                    status.textContent=data.message||'Registration pending';
+                    status.classList.add('text-amber-400');
                     status.classList.remove("text-cyan-400");
                     return false;
                 }
 
                 if (!response.ok || !data || data.status !== "success") {
                     const status = row.querySelector("[data-status]");
-                    status.innerHTML = `<span class="text-red-400">Failed</span>`;
+                    status.textContent=data?.code==='REGISTER_FAILED'?data.message:'Upload failed';
                     status.classList.remove("text-cyan-400");
                     status.classList.add("text-red-400");
                     return false;
@@ -904,6 +921,7 @@
                 return true;
 
             } catch (error) {
+                uploadRowName(row,driveUrl);
                 console.error("Upload error:", error);
                 const status = row.querySelector("[data-status]");
                 status.innerHTML = `<span class="text-red-400">Failed</span>`;
@@ -1004,7 +1022,7 @@
             const uploadWorker = async () => {
                 while (nextIndex < uploadLinks.length) {
                     const index = nextIndex++;
-                    if(v4QuotaReached) { const status=rows[index].querySelector('[data-status]'); status.textContent='Daily upload limit reached'; status.classList.remove('text-cyan-400'); status.classList.add('text-amber-400'); finishedCount++; updateProgress(); continue; }
+                    if(v4QuotaReached) { uploadRowName(rows[index],uploadLinks[index]); const status=rows[index].querySelector('[data-status]'); status.textContent='Daily upload limit reached'; status.classList.remove('text-cyan-400'); status.classList.add('text-amber-400'); finishedCount++; updateProgress(); continue; }
                     const success = await uploadOne(uploadLinks[index], rows[index]);
                     if (success) successCount++;
                     finishedCount++; updateProgress();
