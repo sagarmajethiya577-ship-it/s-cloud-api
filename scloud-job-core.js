@@ -1,3 +1,4 @@
+import {rememberTelegram} from "./telegram-delivery.js";
 // S-Cloud job orchestration V2; no OAuth credentials live in this file.
 // Mirror retries use the original source and a durable per-file/provider lease.
 // Provider-side deduplication is not guaranteed after an ambiguous response.
@@ -316,7 +317,7 @@ export async function executeScloudMirrorJob(fileId, provider, env, uploadPolicy
         await markJob(env,fileId,provider,token,retry.state,retry.reason,retry.next);
         if (didWrite) {
           const fresh = await env.DB.prepare(`SELECT * FROM files WHERE short_id = ? LIMIT 1`).bind(fileId).first();
-          if (fresh) await syncDownloadMetadata(fresh,env);
+          if (fresh) { if (provider==="extract") await rememberTelegram(env,fresh); await syncDownloadMetadata(fresh,env); }
         }
         return { state:retry.state === "review" ? "review" : "retry_scrape", next_run:retry.next, changed:didWrite };
       }
@@ -327,7 +328,7 @@ export async function executeScloudMirrorJob(fileId, provider, env, uploadPolicy
     await markJob(env,fileId,provider,token,"done");
     if (didWrite) {
       const fresh = await env.DB.prepare(`SELECT * FROM files WHERE short_id = ? LIMIT 1`).bind(fileId).first();
-      if (fresh) await syncDownloadMetadata(fresh, env);
+      if (fresh) { if (provider==="extract") await rememberTelegram(env,fresh); await syncDownloadMetadata(fresh, env); }
     }
     return { state:"done", changed:didWrite };
   } catch (error) {

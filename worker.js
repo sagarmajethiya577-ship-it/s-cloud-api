@@ -1,3 +1,4 @@
+import {telegramDestination,rememberTelegram,telegramTick} from "./telegram-delivery.js";
 import { copyFileToSCloud, selectDriveCopyAccount, selectDriveMetadataAccount } from "./drive-handler.js";
 import {
     ensureScloudJobTables,
@@ -1749,238 +1750,6 @@ function jsonHeaders() {
 
 
 // ==================================================
-// DOWNLOAD EARNING / UNIQUE PAID VIEW
-// ==================================================
-
-async function creditDownloadEarning(
-    record,
-    request,
-    env
-) {
-    try {
-        if (
-            !record ||
-            !record.id ||
-            !record.user_id
-        ) {
-            return {
-                credited: false,
-                reason: "invalid_file"
-            };
-        }
-
-        const visitorIP =
-            request.headers.get(
-                "CF-Connecting-IP"
-            ) ||
-            request.headers.get(
-                "X-Real-IP"
-            ) ||
-            (
-                request.headers.get(
-                    "X-Forwarded-For"
-                ) || ""
-            )
-                .split(",")[0]
-                .trim();
-
-        if (!visitorIP) {
-            console.log(
-                `[EARNING] SKIPPED | file=${record.short_id || record.id} | reason=no_ip`
-            );
-
-            return {
-                credited: false,
-                reason: "no_ip"
-            };
-        }
-
-        const user =
-            await env.DB
-                .prepare(
-                    `SELECT
-                        id,
-                        status,
-                        custom_cpm
-                     FROM users
-                     WHERE id = ?
-                     LIMIT 1`
-                )
-                .bind(
-                    record.user_id
-                )
-                .first();
-
-        if (
-            !user ||
-            user.status !==
-                "active"
-        ) {
-            console.log(
-                `[EARNING] SKIPPED | file=${record.short_id || record.id} | reason=user_inactive`
-            );
-
-            return {
-                credited: false,
-                reason: "user_inactive"
-            };
-        }
-
-        const cpm =
-            Number(
-                user.custom_cpm
-            );
-
-        if (
-            !Number.isFinite(cpm) ||
-            cpm <= 0
-        ) {
-            console.log(
-                `[EARNING] SKIPPED | file=${record.short_id || record.id} | reason=invalid_cpm`
-            );
-
-            return {
-                credited: false,
-                reason: "invalid_cpm"
-            };
-        }
-
-        const ipHash =
-            await sha256Hex(visitorIP);
-
-        const browserId = readCookie(request, "scloud_vid");
-        const browserHash = browserId
-            ? await sha256Hex(browserId)
-            : null;
-
-        const earningAmount =
-            Number((cpm / 1000).toFixed(6));
-
-        if (
-            !Number.isFinite(earningAmount) ||
-            earningAmount <= 0
-        ) {
-            return {
-                credited: false,
-                reason: "invalid_amount"
-            };
-        }
-
-        // One earning per uploader per rolling 24 hours for either
-        // the same IP or the same first-party browser cookie.
-        // Also respect legacy IP/day earnings created before migration.
-        const uniqueDownloadId =
-            `earning:${crypto.randomUUID()}`;
-
-        const batchResult =
-            await env.DB.batch([
-                env.DB.prepare(
-                    `INSERT INTO visitor_activity
-                    (user_id, activity_type, ip_hash, browser_hash, occurred_at)
-                    SELECT ?, 'earning', ?, ?, CURRENT_TIMESTAMP
-                    WHERE NOT EXISTS (
-                        SELECT 1
-                        FROM visitor_activity va
-                        WHERE va.user_id = ?
-                          AND va.activity_type = 'earning'
-                          AND va.occurred_at >= datetime('now', '-24 hours')
-                          AND (
-                              va.ip_hash = ?
-                              OR (? IS NOT NULL AND va.browser_hash = ?)
-                          )
-                    )
-                    AND NOT EXISTS (
-                        SELECT 1
-                        FROM earnings e
-                        WHERE e.user_id = ?
-                          AND e.created_at >= datetime('now', '-24 hours')
-                          AND substr(e.download_id, 1, 5) = 'paid:' AND substr(e.download_id, -64) = ?
-                    )`
-                ).bind(
-                    record.user_id,
-                    ipHash,
-                    browserHash,
-                    record.user_id,
-                    ipHash,
-                    browserHash,
-                    browserHash,
-                    record.user_id,
-                    ipHash
-                ),
-                env.DB.prepare(
-                    `INSERT OR IGNORE INTO earnings
-                    (user_id, file_id, download_id, amount, type, status, description)
-                    SELECT ?, ?, ?, ?, ?, ?, ?
-                    WHERE changes() > 0`
-                ).bind(
-                    record.user_id,
-                    record.id,
-                    uniqueDownloadId,
-                    earningAmount,
-                    "download",
-                    "credited",
-                    "Unique download earning (24h IP/browser limit)"
-                ),
-                env.DB.prepare(
-                    `UPDATE users
-                     SET balance = COALESCE(balance, 0) + ?
-                     WHERE id = ? AND changes() > 0`
-                ).bind(
-                    earningAmount,
-                    record.user_id
-                )
-            ]);
-
-        const guardInserted =
-            Number(batchResult?.[0]?.meta?.changes || 0) > 0;
-        const earningInserted =
-            Number(batchResult?.[1]?.meta?.changes || 0) > 0;
-        const credited = guardInserted && earningInserted;
-
-        if (credited) {
-            console.log(
-                `[EARNING] CREDITED | file=${record.short_id || record.id} | user=${record.user_id} | amount=${earningAmount} | limit=rolling-24h`
-            );
-
-            return {
-                credited: true,
-                amount:
-                    earningAmount,
-                window:
-                    "rolling-24h"
-            };
-        }
-
-        console.log(
-            `[EARNING] SKIPPED | file=${record.short_id || record.id} | reason=already_earned_within_24h`
-        );
-
-        return {
-            credited: false,
-            reason:
-                "already_earned_within_24h"
-        };
-
-    } catch (error) {
-        /*
-         * Earning failure must NEVER break
-         * the actual download redirect.
-         */
-        console.error(
-            "[EARNING] ERROR:",
-            error.message
-        );
-
-        return {
-            credited: false,
-            reason:
-                "earning_error"
-        };
-    }
-}
-
-
-// ==================================================
 // MAIN WORKER
 // ==================================================
 
@@ -2327,6 +2096,7 @@ async function prepareFastLinks(shortId, env) {
                                     .first();
 
                             if (recoveredSyncRecord) {
+                                await rememberTelegram(env,recoveredSyncRecord);
                                 await syncDownloadMetadata(
                                     recoveredSyncRecord,
                                     env
@@ -3134,6 +2904,7 @@ export default {
                     LEFT JOIN user_mirror_sites p ON p.user_id=u.id AND p.provider='pixeldrain'
                     WHERE f.short_id=? LIMIT 1`).bind(fileId).first();
                 return new Response(JSON.stringify({allowed: !!record && record.status === "active" && Number(record.sharing_enabled ?? 1) !== 0,
+                    telegram_ready:!!record && !!(await telegramDestination(env,fileId)),
                     controlled_mirror_visibility:{gofile:record?.gofile_visible===1,pixeldrain:record?.pixeldrain_visible===1}}), {
                     headers: {"Content-Type":"application/json", "Cache-Control":"no-store"}
                 });
@@ -3197,6 +2968,7 @@ export default {
             }
             try {
                 if (url.pathname === "/__scloud_jobs/reconcile") {
+                    ctx.waitUntil(telegramTick(env));
                     const body = await request.json();
                     const stats = await reconcileScloudJobs(env, getMirrorUploadPolicy, {maintenance: body?.maintenance === true});
                     return jsonResponse({ status: "success", ...stats });
@@ -7809,6 +7581,7 @@ export default {
                                             .first();
     
                                     if (downloadSyncRecord) {
+                                        await rememberTelegram(env,downloadSyncRecord);
                                         await syncDownloadMetadata(
                                             downloadSyncRecord,
                                             env
@@ -8820,7 +8593,7 @@ export default {
                 ![
                     "instant",
                     "hubcloud",
-                    "gdflix",
+                    "gdflix", "telegram",
                     "gofile",
                     "toxcloud",
                     "pixeldrain"
@@ -8888,13 +8661,18 @@ export default {
                 }
 
                 // ------------------------------------------
-                // PDLINK: GOFILE + PIXELDRAIN
+                // Authorization for private download destinations
                 // ------------------------------------------
                 const permission = await getAccountMirrorVisibility(record.user_id,env);
                 if (permission.failed) return downloadSecurityError("Download temporarily unavailable.",503);
-                if (!permission.ownerFound || record.status !== "active" || !permission.visibility[action] ||
+                if (!permission.ownerFound || record.status !== "active" || !permission.visibility[action==="telegram"?"gdflix":action] ||
                     (action === "instant" && !permission.visibility.hubcloud)) {
                     return downloadSecurityError("This download server is disabled for this account.");
+                }
+                if (action === "telegram") {
+                    const dest = await telegramDestination(env, shortId);
+                    if (!dest) return downloadSecurityError("Telegram unavailable. Reopen your download page.",404);
+                    return privateDownloadRedirect(dest);
                 }
 
 
@@ -8968,11 +8746,7 @@ export default {
                             `[PDLINK] ${action} redirect SUCCESS | file=${shortId}`
                         );
 
-                        await creditDownloadEarning(
-                            record,
-                            request,
-                            env
-                        );
+                        
 
                         return privateDownloadRedirect(target);
 
@@ -9041,11 +8815,7 @@ export default {
                             `[TOXCLOUD] Redirect SUCCESS | file=${shortId}`
                         );
 
-                        await creditDownloadEarning(
-                            record,
-                            request,
-                            env
-                        );
+                        
 
                         return privateDownloadRedirect(record.toxcloud_url);
 
@@ -9205,13 +8975,9 @@ export default {
                             `[INSTANT AUTO] Resolved | file=${shortId}`
                         );
 
-                        // Existing earning system remains on Main Worker.
+                        
                         // Its rolling 24-hour guard is unchanged.
-                        await creditDownloadEarning(
-                            record,
-                            request,
-                            env
-                        );
+                        
 
                         // Redirect only; never proxy file bytes.
                         return new Response(null, {
@@ -9304,11 +9070,7 @@ export default {
                         );
                     }
 
-                    await creditDownloadEarning(
-                        record,
-                        request,
-                        env
-                    );
+                    
 
                     return privateDownloadRedirect(hubcloudUrl);
                 }
@@ -9347,11 +9109,7 @@ export default {
                         );
                     }
 
-                    await creditDownloadEarning(
-                        record,
-                        request,
-                        env
-                    );
+                    
 
                     return privateDownloadRedirect(gdflixUrl);
                 }

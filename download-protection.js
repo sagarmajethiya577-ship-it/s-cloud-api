@@ -1,5 +1,5 @@
 // Opaque browser download tickets. Never put provider URLs or their IDs in public data.
-const DOWNLOAD_TYPES = new Set(['instant','hubcloud','gdflix','gofile','toxcloud','pixeldrain']);
+const DOWNLOAD_TYPES = new Set(['instant','hubcloud','gdflix','telegram','gofile','toxcloud','pixeldrain']);
 const utf8 = new TextEncoder();
 const context = utf8.encode('scloud/download-click/v1');
 const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
