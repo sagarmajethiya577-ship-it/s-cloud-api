@@ -2285,9 +2285,17 @@ async function prepareFastLinks(shortId, env) {
 function scHasUrl(v) {
     return typeof v==='string' && /^https:\/\/drivetot\.website\/[A-Za-z0-9_-]{4,200}(?:[/?#]|$)/i.test(v);
 }
+function scCompleteAt(f) {
+    if(!scHasUrl(f.drivetot_url))return null;
+    const stamp=/^done:([0-9]+)$/.exec(f.mirror_state||'');
+    return stamp?Number(stamp[1])*1000+600000:null;
+}
 function scStage(f) {
     if(f.status!=='active'||Number(f.sharing_enabled??1)===0)return 'private';
-    if(scHasUrl(f.drivetot_url))return 'ready';
+    if(scHasUrl(f.drivetot_url)){
+        if(['running','queued','repairing'].includes(f.mirror_state)||scCompleteAt(f)>Date.now())return 'processing';
+        return 'complete';
+    }
     if(f.mirror_state==='running')return 'processing';
     if(f.mirror_state==='repairing')return 'repairing';
     if(f.mirror_state==='queued')return 'pending';
@@ -2295,11 +2303,10 @@ function scStage(f) {
 }
 function scJobColumn(env){
     if(String(env.SCLOUD_JOBS_ENABLED).toLowerCase()!=='true')return 'NULL AS mirror_state';
-    return `CASE WHEN COALESCE(f.drivetot_url,'') NOT LIKE 'https://drivetot.website/_%'
-      THEN (SELECT CASE WHEN j.state IN ('queued','running') AND j.last_error='Owner repair'
+    return `(SELECT CASE WHEN j.state='done' THEN 'done:'||strftime('%s',j.updated_at)
+                         WHEN j.state IN ('queued','running') AND j.last_error='Owner repair'
                          THEN 'repairing' ELSE j.state END
-            FROM scloud_mirror_jobs j WHERE j.file_id=f.short_id AND j.provider='drivetot')
-      END AS mirror_state`;
+            FROM scloud_mirror_jobs j WHERE j.file_id=f.short_id AND j.provider='drivetot') AS mirror_state`;
 }
 async function repairFile(env,owner,id,reply,ctx,checkOnly=false){
     const fail=(message,status)=>reply({status:'error',message},status);
@@ -2307,11 +2314,12 @@ async function repairFile(env,owner,id,reply,ctx,checkOnly=false){
     const read=()=>env.DB.prepare(`SELECT f.*, ${scJobColumn(env)} FROM files f
         WHERE f.short_id=? AND f.user_id=? AND f.status='active'
         AND COALESCE(f.sharing_enabled,1)<>0 LIMIT 1`).bind(id,owner).first();
-    const ok=(processing,message)=>reply({status:'success',processing,message});
+    const ok=(processing,message,row=f)=>reply({status:'success',processing,message,
+        complete_at:processing==='processing'?scCompleteAt(row):null});
     const f=await read();
     if(!f)return fail('File not available.',404);
     if(checkOnly)return ok(scStage(f),'Status');
-    if(scStage(f)==='ready')return ok('ready','DriveTot link already saved.');
+    if(scHasUrl(f.drivetot_url))return ok(scStage(f),'DriveTot link already saved.');
     if(['processing','repairing'].includes(scStage(f)))return ok(scStage(f),'Already in progress.');
     if(!f.drive_url)return fail('Source link missing.',409);
     if(![null,undefined,'','Not Found'].includes(f.drivetot_url))return fail('Unexpected saved link. Please contact support.',409);
@@ -2331,7 +2339,7 @@ async function repairFile(env,owner,id,reply,ctx,checkOnly=false){
         if(!fresh)return fail('File not available.',404);
         const stage=scStage(fresh);
         if(stage==='repair')return fail('Repair not due yet or job cancelled. Try again later.',409);
-        return ok(stage,stage==='ready'?'DriveTot link already saved.':'Already scheduled.');
+        return ok(stage,scHasUrl(fresh.drivetot_url)?'DriveTot link already saved.':'Already scheduled.',fresh);
     }
     const due=Number(accepted.available_at);
     if(due<=now)ctx.waitUntil(executeScloudMirrorJob(id,'drivetot',env,getMirrorUploadPolicy,syncDownloadMetadata,
@@ -2371,6 +2379,7 @@ async function filesForUser(env, userId) {
             .all();
     return results.map(row=>{
         const processing=scStage(row);
+        if(processing==='processing')row.complete_at=scCompleteAt(row);
         delete row.mirror_state;
         return {...row,processing};
     });
@@ -6756,6 +6765,14 @@ export default {
                 // Durable mirror and cleanup jobs live in this SAME D1 database.
                 await ensureScloudJobTables(env);
 
+                const uploadFormat=(mime,name)=>{
+                    const value=String(mime||'').split(';')[0].trim().toLowerCase();
+                    if(value==='video/mkv')return 'video/x-matroska';
+                    if(value.includes('/') && value!=='application/octet-stream')return value;
+                    const ext=String(name||'').split('.').pop().toLowerCase();
+                    const known={mkv:'video/x-matroska',mp4:'video/mp4',webm:'video/webm',avi:'video/x-msvideo',mov:'video/quicktime',zip:'application/zip',mp3:'audio/mpeg',pdf:'application/pdf'};
+                    return Object.hasOwn(known,ext)?known[ext]:(value==='application/octet-stream'?value:'Unknown');
+                };
                 let resumeDirect=null;
                 const existingSourceReply = async (allowResume=true) => {
                     const previous = await env.DB.prepare(`
@@ -6763,7 +6780,7 @@ export default {
                                MAX(0,CAST(strftime('%s','now') AS INTEGER)-CAST(strftime('%s',s.updated_at) AS INTEGER)) AS age_sec,
                                s.file_short_id, s.copied_drive_id,
                                f.short_id AS existing_short_id,
-                               f.file_name, f.file_size,
+                               f.file_name, f.file_size, f.mime_type,
                                f.status AS file_status,
                                f.sharing_enabled
                         FROM scloud_upload_sources AS s
@@ -6792,6 +6809,7 @@ export default {
                             data: {
                                 file_name: previous.file_name || "Unknown File",
                                 file_size: previous.file_size || "Unknown",
+                                mime_type: uploadFormat(previous.mime_type,previous.file_name),
                                 short_id: existingShortId,
                                 short_link: existingLink,
                                 already_uploaded: true,
@@ -7714,6 +7732,7 @@ export default {
                                 actualFileName,
                             file_size:
                                 exactFileSize,
+                            mime_type: uploadFormat(actualMimeType,actualFileName),
                             short_id:
                                 shortId,
                             short_link:

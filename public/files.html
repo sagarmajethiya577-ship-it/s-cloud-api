@@ -575,7 +575,7 @@
 
 .sc-stage{margin:12px 0 -5px}.sc-tag{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:24px;font-size:11px;font-weight:600;line-height:1.5;color:#b9c6dc;background:#253449}
 .sc-tag:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
-.sc-tag-ready{color:#58e8bd;background:#103831}.sc-tag-processing{color:#79ccff;background:#153454}
+.sc-tag-complete{color:#58e8bd;background:#103831}.sc-tag-processing{color:#79ccff;background:#153454}
 .sc-tag-repairing{color:#c8b4ff;background:#362858}.sc-tag-pending{color:#ffcf79;background:#392f21}.sc-tag-repair{color:#ff9cac;background:#412533}
 </style>
 </head>
@@ -869,7 +869,7 @@
                 </div>
 
                 <p class="text-gray-400 text-sm">
-                    Ready means DriveTot has returned a share ID. Refresh to check progress.
+                    Files show Complete 10 minutes after DriveTot saves the link. Refresh to check progress.
                 </p>
             </div>
 
@@ -2267,6 +2267,7 @@
 
 
             renderMobile();
+            scTick();
             renderPagination();
             v4UpdateSelection();
         }
@@ -2276,6 +2277,34 @@
            DESKTOP TABLE
            ============================================================ */
 
+        var scTimer;
+        function scTick(){
+            clearTimeout(scTimer);
+            let next=Infinity;
+            const now=Date.now();
+            for(const card of $('mobileFiles').querySelectorAll('[data-sc-id]')){
+                const file=filteredFiles[Number(card.dataset.fileIndex)];
+                if(!file||String(file.short_id||file.id)!==card.dataset.scId)continue;
+                if(!file.complete_at&&['pending','processing','repairing'].includes(file.processing)){
+                    const id=card.dataset.scId;
+                    if(!document.hidden&&/^[a-zA-Z0-9_-]+$/.test(id)&&!scChecked.has(file)&&!scWatches.has(id)){
+                        scChecked.add(file);
+                        scWatchRepair(id,[30000,570000]);
+                    }
+                    continue;
+                }
+                if(file.processing!=='processing'||!file.complete_at)continue;
+                const left=Number(file.complete_at)-now;
+                if(left>0){next=Math.min(next,left);continue}
+                if(left<=0){
+                    file.processing='complete';
+                    const tag=card.querySelector('.sc-tag');
+                    if(tag){tag.className='sc-tag sc-tag-complete';tag.textContent='Complete'}
+                }
+            }
+            if(Number.isFinite(next))scTimer=setTimeout(scTick,Math.min(next,600000));
+        }
+        document.addEventListener('visibilitychange',()=>{if(!document.hidden)scTick()});
         function renderMobile() {
 
             const container =
@@ -2310,9 +2339,9 @@
         function createMobileCard(file,index) {
             const id=String(file.short_id || file.id || ""), safe=escapeHtml(id);
             const deleted=isDeleted(file), sharing=isSharingEnabled(file);
-            const stage=['ready','pending','repair','processing','repairing','private'].includes(file.processing)?file.processing:'pending';
-            const label={ready:'Ready',pending:'Pending',processing:'Processing',repairing:'Re-processing',repair:'Needs repair',private:'Private'}[stage];
-            const lock=['ready','private','processing','repairing'].includes(stage);
+            const stage=['complete','pending','repair','processing','repairing','private'].includes(file.processing)?file.processing:'pending';
+            const label={complete:'Complete',pending:'Processing',processing:'Processing',repairing:'Re-processing',repair:'Needs repair',private:'Private'}[stage];
+            const lock=['complete','private','processing','repairing'].includes(stage);
             const title=escapeHtml(getFileName(file)).replace(/([._-])/g,"$1<wbr>");
             const size=formatSize(file);
             const button=(action,style,label,icon,disabled=false)=>
@@ -2320,7 +2349,7 @@
             return `<article class="sc-file" data-sc-id="${safe}" data-file-index="${index}">
                 <div class="sc-title"><span class="sc-icon"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3H21V21H3ZM7 3V21M17 3V21M3 8H7M3 16H7M17 8H21M17 16H21M7 12H17"/></svg></span><h3>${title}</h3>
                 <input hidden type="checkbox" class="v4-file-check" aria-label="Select file" data-select-id="${safe}" onchange="v4ToggleFile(this)"></div>
-                <div class="sc-stage"><span class="sc-tag sc-tag-${stage}">${label}</span></div>
+                <div class="sc-stage"><span class="sc-tag sc-tag-${stage==='pending'?'processing':stage}">${label}</span></div>
                 <div class="sc-meta"><span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5H21V21H3ZM3 10H21M8 3V7M16 3V7"/></svg>${escapeHtml(formatDate(file))}</span>
                 ${size?'<span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 15L6 5H18L21 15V20H3ZM3 14H21M7 17H8"/></svg>'+escapeHtml(size)+'</span>':''}
                 <span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12Q12 -3 22 12Q12 27 2 12ZM15 12A3 3 0 1 1 9 12 3 3 0 0 1 15 12Z"/></svg>${formatViews(getViews(file))} views</span></div>
@@ -2353,23 +2382,25 @@
             const m=String(f.file_size??f.size??'').trim().match(/^([0-9.]+)\s*([kmgtp]?)i?b?$/i);
             return m?(Number(m[1])||0)*1024**' kmgtp'.indexOf(m[2].toLowerCase()||' '):0;
         }
-        // Only follow an accepted repair, with bounded, read-only checks.
+        // Bounded read-only checks, only while the file is visible.
+        const scChecked=new WeakSet();
         const scWatches=new Map();
-        async function scWatchRepair(id){
+        async function scWatchRepair(id,delays=[4000,8000,15000,573000]){
             const token={};scWatches.set(id,token);
             try {
-                for(const delay of [4000,8000,15000]){
+                for(const delay of delays){
                     await new Promise(resolve=>setTimeout(resolve,delay));
                     if(document.hidden||scWatches.get(id)!==token||!document.querySelector('#mobileFiles [data-sc-id="'+id+'"]'))return;
                     const res=await fetch('/api/repair',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({file_id:id,checkOnly:true})});
                     if(!res.ok)return;
                     const data=await res.json(),file=findFileById(id);
-                    if(!file||scWatches.get(id)!==token||file.processing==='ready'||!data.processing)return;
-                    if(file.processing!==data.processing){
+                    if(!file||scWatches.get(id)!==token||file.processing==='complete'||!data.processing)return;
+                    if(file.processing!==data.processing||file.complete_at!==data.complete_at){
+                        file.complete_at=data.complete_at;
                         file.processing=data.processing;
                         if(!v4BulkBusy&&!v4SelectionVisible()&&!scBusy.size)renderFiles();
                     }
-                    if(!['processing','repairing'].includes(data.processing))return;
+                    if(data.complete_at||!['pending','processing','repairing'].includes(data.processing))return;
                 }
             }catch{}finally{if(scWatches.get(id)===token)scWatches.delete(id)}
         }
@@ -2399,9 +2430,9 @@
                     const data=await response.json();
                     if(!response.ok||data.status!=='success')throw Error(data.message||'Refresh to check status.');
                     const current=findFileById(id);
-                    if(current)current.processing=data.processing;
+                    if(current){current.processing=data.processing;current.complete_at=data.complete_at;}
                     if(data.processing==='repairing')scWatchRepair(id);
-                    showToast(data.processing==='ready'?'success':'info','Repair',data.message);
+                    showToast(data.processing==='complete'?'success':'info','Repair',data.message);
                 }catch(err){showToast('error','Repair',err.message||'Refresh to check status.')}
                 finally{scBusy.delete(id);renderFiles();}
             }
