@@ -551,7 +551,28 @@
   .scloud-share-tab { font-size: 10.5px; }
 }
 
-    </style>
+
+#mobileFiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;container-type:inline-size}
+.sc-file{padding:19px;border:1px solid #273448;background:linear-gradient(115deg,#162235,#121b2c);border-radius:16px;min-width:0;display:flex;flex-direction:column;color:#f3f7ff}
+.sc-title{display:flex;align-items:flex-start;gap:13px}.sc-title h3{font-size:16px;line-height:1.5;font-weight:600;overflow-wrap:anywhere;min-width:0;flex:1}
+.sc-file svg,#sc-sort svg{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.8}
+.sc-icon{display:grid;place-items:center;border-radius:12px;background:#1b3051;color:#7fbaff;flex:none;height:42px;width:42px;border:1px solid #2a4363}.sc-icon svg{width:22px;height:22px}
+.sc-meta{margin-top:auto;display:flex;align-items:center;flex-wrap:wrap;font-size:12px;padding:17px 0;color:#b2c2d9;gap:8px 20px}.sc-meta span{display:flex;align-items:center;gap:5px;white-space:nowrap}.sc-meta span:last-child svg{color:#74bdff}
+.sc-actions{display:grid;grid-template-columns:1.2fr 1.2fr 1fr 1fr;gap:8px;border-top:1px solid #2b394f;padding-top:14px}
+.sc-actions button,#sc-sort button{display:flex;align-items:center;justify-content:center;gap:5px;font-size:12px;min-height:42px;border-radius:10px;border-width:1px;font-weight:600;padding:6px 3px}
+.sc-blue{background:#184576;color:#a8d9ff;border-color:#275a8d}.sc-teal{background:#103b3e;color:#64e5d5;border-color:#1d5154}.sc-red{background:#392231;color:#ff97a4;border-color:#553141}.sc-gold{background:#382f24;color:#f4c579;border-color:#4f412e}
+.sc-actions button:hover{filter:brightness(1.2)}.sc-actions button:disabled{opacity:.45;cursor:default}
+.sc-file input{width:20px;height:20px;accent-color:#4cd5e7;flex:none}.sc-file:has(input:checked){border-color:#47d3e8}
+#mobileFiles.sc-selecting .sc-actions,#filesContent:not(.sc-selecting) [data-v4-action],#filesContent:not(.sc-selecting) #v4SelectedCount{display:none}
+#sc-sort{position:relative;z-index:12}#sc-sort button{padding:8px 12px;color:#deebff;background:#0a111f;border-color:#2a384e;gap:9px;width:100%;justify-content:space-between}
+#sc-options{position:absolute;right:0;top:calc(100% + 6px);width:176px;padding:5px;border:1px solid #32435c;background:#152035;border-radius:14px;box-shadow:0 12px 30px #0006}
+#sc-sort #sc-options button{background:transparent;border:none}#sc-sort #sc-options button:is(:hover,[aria-pressed=true]){background:#163849;color:#65dfed}
+#pagination{margin-top:16px;border-radius:14px}#paginationButtons{flex-wrap:wrap}
+@container (max-width:1030px){.sc-actions{grid-template-columns:1fr 1fr}}
+@media(max-width:1130px){.sc-actions{grid-template-columns:1fr 1fr}}
+@media(max-width:800px){#mobileFiles{grid-template-columns:1fr;gap:13px}.sc-file{padding:15px}.sc-title h3{font-size:15px}.sc-icon{width:36px;height:36px}.sc-title{gap:10px}.sc-meta{justify-content:space-between;gap:5px;padding:14px 0}.page-controls{flex-wrap:wrap}.page-controls>.relative:first-child{flex:1 0 100%}#sc-sort{flex:1}#sc-options{left:0;right:auto}.sc-actions button{min-height:43px}}
+@media(max-width:380px){.sc-meta{font-size:11px}.sc-meta svg{width:13px}.sc-meta span{gap:3px}}
+</style>
 </head>
 
 <body class="min-h-screen text-white pb-10">
@@ -759,6 +780,10 @@
                             class="dropdown-menu absolute right-0 top-12 w-52 z-50"
                         >
                             <div class="glass-card overflow-hidden">
+                                <div class="px-5 py-3 border-b border-gray-700/50" style="overflow-wrap:anywhere">
+                                    <p id="profileMenuName" class="text-sm font-semibold text-white"></p>
+                                    <p id="profileMenuEmail" class="text-xs text-gray-400"></p>
+                                </div>
 
                                 <a
                                     href="/settings"
@@ -896,18 +921,9 @@
 
                 </div>
 
-                <!-- Sort -->
-                <select
-                    id="sortSelect"
-                    class="select-box rounded-xl py-2.5 px-4 text-sm cursor-pointer hidden sm:block"
-                >
-                    <option value="newest">Newest First</option>
-                    <option value="oldest">Oldest First</option>
-                    <option value="views">Most Views</option>
-                    <option value="name">Name A-Z</option>
-                </select>
-
-                <!-- Refresh -->
+                <div id="sc-sort"><input id="sortSelect" type="hidden" value="newest">
+<button type="button" id="sc-choice" aria-expanded="false" aria-controls="sc-options"><span>Newest First</span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button><div id="sc-options" hidden><button type="button" data-order="newest" aria-pressed="true">Newest First</button><button type="button" data-order="oldest" aria-pressed="false">Oldest First</button><button type="button" data-order="name" aria-pressed="false">Name A–Z</button><button type="button" data-order="largest" aria-pressed="false">Largest First</button><button type="button" data-order="views" aria-pressed="false">Most Views</button></div></div>
+<!-- Refresh -->
                 <button
                     type="button"
                     onclick="loadFiles(true)"
@@ -1062,56 +1078,8 @@
     <button type="button" data-v4-action="off" disabled class="px-3 py-2 rounded-lg text-xs font-medium border border-gray-700 bg-[#0a0e17] hover:border-cyan-500/50 disabled:opacity-40 disabled:cursor-not-allowed" onclick="v4ConfirmAction('off')">Sharing OFF</button>
     <button type="button" data-v4-action="delete" disabled class="px-3 py-2 rounded-lg text-xs font-medium border border-gray-700 bg-[#0a0e17] hover:border-cyan-500/50 disabled:opacity-40 disabled:cursor-not-allowed text-red-400" onclick="v4ConfirmAction('delete')">Bulk delete</button>
 </div>
-            <!-- Desktop Table -->
-            <div
-                id="desktopFiles"
-                class="glass-card shadow-2xl overflow-hidden"
-            >
-                <div class="table-scroll pb-1">
-                    <table class="w-full text-left whitespace-nowrap min-w-[920px]">
-
-                        <thead
-                            style="background: rgba(17,24,39,.4);"
-                            class="border-b border-[rgba(148,163,184,.085)] text-gray-400"
-                        >
-                            <tr>
-
-                                <th class="px-6 py-4 font-semibold uppercase tracking-wider text-[11px]">
-                                    File Details
-                                </th>
-
-                                <th class="px-6 py-4 font-semibold uppercase tracking-wider text-[11px]">
-                                    File Link
-                                </th>
-
-                                <th class="px-6 py-4 font-semibold uppercase tracking-wider text-[11px] text-center">
-                                    Views
-                                </th>
-
-                                <th class="px-6 py-4 font-semibold uppercase tracking-wider text-[11px] text-center">
-                                    Earnings
-                                </th>
-
-                                <th class="px-6 py-4 font-semibold uppercase tracking-wider text-[11px] text-center">
-                                    Status
-                                </th>
-
-                                <th class="px-6 py-4 font-semibold uppercase tracking-wider text-[11px] text-right">
-                                    Actions
-                                </th>
-
-                            </tr>
-                        </thead>
-
-                        <tbody
-                            id="filesTableBody"
-                            class="divide-y divide-[rgba(148,163,184,.085)] text-sm"
-                        ></tbody>
-
-                    </table>
-                </div>
-
-                <!-- Desktop Pagination -->
+            <div id="mobileFiles"></div>
+<!-- Desktop Pagination -->
                 <div
                     id="pagination"
                     class="px-6 py-4 border-t border-[rgba(148,163,184,.085)] flex items-center justify-between bg-[rgba(17,24,39,.2)] pagination-wrap"
@@ -1128,14 +1096,6 @@
                         class="flex gap-1 pagination-buttons"
                     ></div>
                 </div>
-            </div>
-
-            <!-- Mobile Cards -->
-            <div
-                id="mobileFiles"
-                class="hidden space-y-3"
-            ></div>
-
         </section>
 
     </main>
@@ -1511,6 +1471,8 @@
             const allIds=v4ScopeIds('all'), pageIds=v4ScopeIds('page'), existing=new Set(allIds);
             for(const id of v4Selected) if(!existing.has(id)) v4Selected.delete(id);
             const visible=v4SelectionVisible();
+            for(const id of ['filesContent','mobileFiles'])$(id).classList.toggle('sc-selecting',visible);
+            document.querySelectorAll('[data-sc-act]:not([data-sc-act="copy"])').forEach(b=>b.disabled=v4SupportReadOnly||v4BulkBusy||!b.closest('[data-sc-id]').dataset.scId);
             document.querySelectorAll('.v4-file-check').forEach(c=>{
                 c.checked=v4Selected.has(c.dataset.selectId);
                 c.hidden=!visible||!existing.has(c.dataset.selectId);
@@ -2041,6 +2003,7 @@
 
             filteredFiles.sort((a, b) => {
 
+                if(sort==="largest")return scBytes(b)-scBytes(a);
                 if (sort === "oldest") {
                     return getTimestamp(a) - getTimestamp(b);
                 }
@@ -2282,206 +2245,6 @@
         }
 
 
-        function formatEarnings(file) {
-
-            /*
-             * /api/files returns the real credited earnings
-             * for each file.
-             */
-
-            const amount =
-                file?.earnings ??
-                file?.earning ??
-                file?.total_earnings;
-
-            if (
-                amount === null ||
-                amount === undefined ||
-                amount === ""
-            ) {
-                return "—";
-            }
-
-            const numeric =
-                Number(amount);
-
-            if (!Number.isFinite(numeric)) {
-                return "—";
-            }
-
-            // Always show earnings with at least three decimal places.
-            // This keeps zero as $0.000 and small credited amounts visible.
-            if (numeric === 0) {
-                return "$0.000";
-            }
-
-            if (Math.abs(numeric) < 0.01) {
-                const precise = numeric
-                    .toFixed(8)
-                    .replace(/0+$/, "")
-                    .replace(/\\.$/, "");
-
-                return "$" + precise;
-            }
-
-            return "$" + numeric.toFixed(3);
-        }
-
-
-        /* ============================================================
-           FILE ICON
-           ============================================================ */
-
-        function getFileIcon(file) {
-
-            const mime = getMime(file);
-            const name = getFileName(file).toLowerCase();
-
-            let type = "other";
-
-            if (
-                mime.startsWith("video/") ||
-                /\.(mp4|mkv|avi|mov|webm|m4v|flv|wmv|ts)$/i.test(name)
-            ) {
-                type = "video";
-            } else if (
-                mime.startsWith("audio/") ||
-                /\.(mp3|aac|flac|wav|m4a|ogg)$/i.test(name)
-            ) {
-                type = "audio";
-            } else if (
-                mime.startsWith("image/") ||
-                /\.(jpg|jpeg|png|webp|gif|bmp|svg)$/i.test(name)
-            ) {
-                type = "image";
-            } else if (
-                mime.includes("zip") ||
-                mime.includes("rar") ||
-                mime.includes("7z") ||
-                /\.(zip|rar|7z|tar|gz)$/i.test(name)
-            ) {
-                type = "archive";
-            } else if (
-                mime.includes("pdf") ||
-                mime.includes("text") ||
-                mime.includes("document") ||
-                mime.includes("spreadsheet") ||
-                /\.(pdf|txt|doc|docx|xls|xlsx|csv)$/i.test(name)
-            ) {
-                type = "document";
-            }
-
-            let icon = "";
-
-            if (type === "video") {
-                icon = `
-                    <svg
-                        class="w-5 h-5"
-                        fill="none"
-                        stroke="currentColor"
-                        viewBox="0 0 24 24"
-                    >
-                        <path
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            stroke-width="2"
-                            d="M7 4v16M17 4v16M3 8h4m10 0h4M3 12h18M3 16h4m10 0h4M4 20h16a1 1 0 001-1V5a1 1 0 00-1-1H4a1 1 0 00-1 1v14a1 1 0 001 1z"
-                        ></path>
-                    </svg>
-                `;
-            } else if (type === "audio") {
-                icon = `
-                    <svg
-                        class="w-5 h-5"
-                        fill="none"
-                        stroke="currentColor"
-                        viewBox="0 0 24 24"
-                    >
-                        <path
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            stroke-width="2"
-                            d="M9 19V6l12-3v13M9 19a3 3 0 11-6 0 3 3 0 016 0zm12-3a3 3 0 11-6 0 3 3 0 016 0z"
-                        ></path>
-                    </svg>
-                `;
-            } else if (type === "image") {
-                icon = `
-                    <svg
-                        class="w-5 h-5"
-                        fill="none"
-                        stroke="currentColor"
-                        viewBox="0 0 24 24"
-                    >
-                        <path
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            stroke-width="2"
-                            d="M4 5a2 2 0 012-2h12a2 2 0 012 2v14a2 2 0 01-2 2H6a2 2 0 01-2-2V5zm3 10l2.5-3 2 2.5 3-4L18 17H7z"
-                        ></path>
-                    </svg>
-                `;
-            } else if (type === "archive") {
-                icon = `
-                    <svg
-                        class="w-5 h-5"
-                        fill="none"
-                        stroke="currentColor"
-                        viewBox="0 0 24 24"
-                    >
-                        <path
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            stroke-width="2"
-                            d="M5 8h14M5 8l1-4h12l1 4M5 8v11a2 2 0 002 2h10a2 2 0 002-2V8M10 12h4"
-                        ></path>
-                    </svg>
-                `;
-            } else if (type === "document") {
-                icon = `
-                    <svg
-                        class="w-5 h-5"
-                        fill="none"
-                        stroke="currentColor"
-                        viewBox="0 0 24 24"
-                    >
-                        <path
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            stroke-width="2"
-                            d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
-                        ></path>
-                    </svg>
-                `;
-            } else {
-                icon = `
-                    <svg
-                        class="w-5 h-5"
-                        fill="none"
-                        stroke="currentColor"
-                        viewBox="0 0 24 24"
-                    >
-                        <path
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            stroke-width="2"
-                            d="M9 13h6m-3-3v6m-8 5h16a2 2 0 002-2V7a2 2 0 00-2-2h-5l-2-2H5a2 2 0 00-2 2v14a2 2 0 002 2z"
-                        ></path>
-                    </svg>
-                `;
-            }
-
-            return {
-                type,
-                icon
-            };
-        }
-
-
-        /* ============================================================
-           RENDER
-           ============================================================ */
-
         function renderFiles() {
             v4UpdateSelection();
 
@@ -2522,7 +2285,7 @@
             empty.classList.add("hidden");
             content.classList.remove("hidden");
 
-            renderDesktop();
+
             renderMobile();
             renderPagination();
             v4UpdateSelection();
@@ -2531,262 +2294,6 @@
 
         /* ============================================================
            DESKTOP TABLE
-           ============================================================ */
-
-        function renderDesktop() {
-
-            const tbody = $("filesTableBody");
-
-            if (!tbody) {
-                return;
-            }
-
-            const start =
-                (currentPage - 1) *
-                FILES_PER_PAGE;
-
-            const pageFiles =
-                filteredFiles.slice(
-                    start,
-                    start + FILES_PER_PAGE
-                );
-
-            tbody.innerHTML =
-                pageFiles
-                    .map((file, index) => {
-                        return createDesktopRow(
-                            file,
-                            start + index
-                        );
-                    })
-                    .join("");
-        }
-
-
-        function createDesktopRow(file, index) {
-
-            const fileName =
-                getFileName(file);
-
-            const icon =
-                getFileIcon(file);
-
-            const link =
-                getFileLink(file);
-
-            const views =
-                getViews(file);
-
-            const deleted =
-                isDeleted(file);
-
-            const sharingEnabled =
-                isSharingEnabled(file);
-
-            const size =
-                formatSize(file);
-
-            const date =
-                formatDate(file);
-
-            const earnings =
-                formatEarnings(file);
-
-            const shortId =
-                file?.short_id ||
-                file?.id ||
-                "";
-
-            const safeId =
-                escapeHtml(shortId);
-
-            const deletedClass =
-                deleted
-                    ? " opacity-60"
-                    : "";
-
-            const nameClass =
-                deleted
-                    ? "text-gray-400 line-through"
-                    : "text-gray-200";
-
-            const iconClass =
-                `file-icon ${icon.type}`;
-
-            let statusHtml = "";
-
-            if (deleted) {
-                statusHtml = `
-                    <span class="status-deleted">
-                        Removed
-                    </span>
-                `;
-            } else if (!sharingEnabled) {
-                statusHtml = `
-                    <span class="status-other">Sharing Off</span>
-                `;
-            } else if (getStatus(file) === "active") {
-                statusHtml = `
-                    <span class="status-active">
-                        <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                        Active
-                    </span>
-                `;
-            } else {
-                statusHtml = `
-                    <span class="status-other">
-                        ${escapeHtml(getStatus(file))}
-                    </span>
-                `;
-            }
-
-            let linkHtml = "";
-
-            if (deleted || !sharingEnabled || !link) {
-                linkHtml = `
-                    <div class="text-gray-500 text-xs italic">
-                        Link disabled
-                    </div>
-                `;
-            } else {
-                linkHtml = `
-                    <div class="flex items-center gap-2">
-                        <input
-                            type="text"
-                            readonly
-                            value="${escapeHtml(link)}"
-                            class="bg-[#0a0e17] border border-gray-700/50 rounded px-2.5 py-1.5 text-cyan-400 text-xs font-mono outline-none w-44"
-                        >
-
-                        <button
-                            type="button"
-                            data-file-id="${safeId}" onclick="copyFileLinkById(this.dataset.fileId, this)"
-                            class="p-1.5 text-gray-400 hover:text-white hover:bg-gray-700 rounded transition shrink-0"
-                            title="Copy Link"
-                        >
-                            <svg
-                                class="w-4 h-4"
-                                fill="none"
-                                stroke="currentColor"
-                                viewBox="0 0 24 24"
-                            >
-                                <path
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    stroke-width="2"
-                                    d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
-                                ></path>
-                            </svg>
-                        </button>
-                    </div>
-                `;
-            }
-
-            const actionHtml = deleted
-                ? `
-                    <button
-                        type="button"
-                        class="text-xs text-gray-500 font-medium px-3 py-1.5 bg-gray-800/60 rounded-lg border border-gray-700 cursor-not-allowed"
-                        title="Deleted files cannot currently be restored"
-                    >
-                        Removed
-                    </button>
-                `
-                : `
-                    <button
-                        type="button"
-                        data-file-id="${safeId}" onclick="openActionMenu(this.dataset.fileId, this, event)"
-                        class="p-2 text-gray-400 hover:text-white hover:bg-gray-800 rounded-lg transition"
-                        title="Options"
-                    >
-                        <svg
-                            class="w-5 h-5"
-                            fill="none"
-                            stroke="currentColor"
-                            viewBox="0 0 24 24"
-                        >
-                            <path
-                                stroke-linecap="round"
-                                stroke-linejoin="round"
-                                stroke-width="2"
-                                d="M12 5v.01M12 12v.01M12 19v.01M12 6a1 1 0 110-2 1 1 0 010 2zm0 7a1 1 0 110-2 1 1 0 010 2zm0 7a1 1 0 110-2 1 1 0 010 2z"
-                            ></path>
-                        </svg>
-                    </button>
-                `;
-
-            return `
-                <tr
-                    class="file-row${deletedClass}"
-                    data-file-index="${index}"
-                >
-
-                    <td class="px-6 py-4">
-                        <div class="flex items-center gap-3">
-
-<input type="checkbox" hidden class="v4-file-check w-4 h-4 accent-cyan-500 shrink-0" aria-label="Select file" data-select-id="${safeId}" ${v4Selected.has(String(shortId))?'checked':''} ${deleted?'disabled':''} onchange="v4ToggleFile(this)">
-                            <div class="${iconClass}">
-                                ${icon.icon}
-                            </div>
-
-                            <div class="max-w-[220px] sm:max-w-sm">
-
-                                <div
-                                    class="${nameClass} font-semibold truncate"
-                                    title="${escapeHtml(fileName)}"
-                                    data-file-name
-                                >
-                                    ${escapeHtml(fileName)}
-                                </div>
-
-                                <div class="text-gray-500 text-[11px] mt-0.5 flex items-center gap-2">
-
-                                    <span>
-                                        Uploaded: ${escapeHtml(date)}
-                                    </span>
-
-                                    ${
-                                        size
-                                            ? `
-                                                <span class="text-gray-700">•</span>
-                                                <span>${escapeHtml(size)}</span>
-                                            `
-                                            : ""
-                                    }
-
-                                </div>
-                            </div>
-
-                        </div>
-                    </td>
-
-                    <td class="px-6 py-4">
-                        ${linkHtml}
-                    </td>
-
-                    <td class="px-6 py-4 text-center font-bold text-gray-300">
-                        ${formatViews(views)}
-                    </td>
-
-                    <td class="px-6 py-4 text-center font-bold text-emerald-400">
-                        ${earnings}
-                    </td>
-
-                    <td class="px-6 py-4 text-center">
-                        ${statusHtml}
-                    </td>
-
-                    <td class="px-6 py-4 text-right">
-                        ${actionHtml}
-                    </td>
-
-                </tr>
-            `;
-        }
-
-
-        /* ============================================================
-           MOBILE
            ============================================================ */
 
         function renderMobile() {
@@ -2820,218 +2327,70 @@
         }
 
 
-        function createMobileCard(file, index) {
-
-            const fileName =
-                getFileName(file);
-
-            const icon =
-                getFileIcon(file);
-
-            const link =
-                getFileLink(file);
-
-            const views =
-                getViews(file);
-
-            const deleted =
-                isDeleted(file);
-
-            const sharingEnabled =
-                isSharingEnabled(file);
-
-            const size =
-                formatSize(file);
-
-            const date =
-                formatDate(file);
-
-            const earnings =
-                formatEarnings(file);
-
-            const shortId =
-                file?.short_id ||
-                file?.id ||
-                "";
-
-            const safeId =
-                escapeHtml(shortId);
-
-            let statusHtml = "";
-
-            if (deleted) {
-                statusHtml = `
-                    <span class="status-deleted">
-                        Removed
-                    </span>
-                `;
-            } else if (!sharingEnabled) {
-                statusHtml = `
-                    <span class="status-other">Sharing Off</span>
-                `;
-            } else if (getStatus(file) === "active") {
-                statusHtml = `
-                    <span class="status-active">
-                        <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                        Active
-                    </span>
-                `;
-            } else {
-                statusHtml = `
-                    <span class="status-other">
-                        ${escapeHtml(getStatus(file))}
-                    </span>
-                `;
-            }
-
-            const linkHtml =
-                deleted || !sharingEnabled || !link
-                    ? `
-                        <div class="text-gray-500 text-xs italic">
-                            Link disabled
-                        </div>
-                    `
-                    : `
-                        <div class="flex items-center gap-2 min-w-0">
-
-                            <input
-                                type="text"
-                                readonly
-                                value="${escapeHtml(link)}"
-                                class="bg-[#0a0e17] border border-gray-700/50 rounded-lg px-2.5 py-2 text-cyan-400 text-[11px] font-mono outline-none min-w-0 flex-1"
-                            >
-
-                            <button
-                                type="button"
-                                data-file-id="${safeId}" onclick="copyFileLinkById(this.dataset.fileId, this)"
-                                class="p-2 text-gray-400 hover:text-white hover:bg-gray-700 rounded-lg transition shrink-0"
-                                title="Copy Link"
-                            >
-                                <svg
-                                    class="w-4 h-4"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    viewBox="0 0 24 24"
-                                >
-                                    <path
-                                        stroke-linecap="round"
-                                        stroke-linejoin="round"
-                                        stroke-width="2"
-                                        d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
-                                    ></path>
-                                </svg>
-                            </button>
-
-                        </div>
-                    `;
-
-            return `
-                <div
-                    class="mobile-file-card glass-card p-4 ${deleted ? "opacity-60" : ""}"
-                    data-file-index="${index}"
-                >
-
-                    <div class="flex items-start gap-3">
-
-<input type="checkbox" hidden class="v4-file-check w-4 h-4 accent-cyan-500 shrink-0" aria-label="Select file" data-select-id="${safeId}" ${v4Selected.has(String(shortId))?'checked':''} ${deleted?'disabled':''} onchange="v4ToggleFile(this)">
-                        <div class="file-icon ${icon.type}">
-                            ${icon.icon}
-                        </div>
-
-                        <div class="min-w-0 flex-1">
-
-                            <div class="flex items-start justify-between gap-3">
-
-                                <div class="min-w-0">
-                                    <h3
-                                        class="${deleted ? "text-gray-400 line-through" : "text-gray-200"} font-semibold text-sm truncate"
-                                        title="${escapeHtml(fileName)}"
-                                    >
-                                        ${escapeHtml(fileName)}
-                                    </h3>
-
-                                    <p class="text-gray-500 text-[11px] mt-1">
-                                        ${escapeHtml(date)}
-                                        ${
-                                            size
-                                                ? ` • ${escapeHtml(size)}`
-                                                : ""
-                                        }
-                                    </p>
-                                </div>
-
-                                ${
-                                    deleted
-                                        ? ""
-                                        : `
-                                            <button
-                                                type="button"
-                                                data-file-id="${safeId}" onclick="openActionMenu(this.dataset.fileId, this, event)"
-                                                class="p-1.5 text-gray-400 hover:text-white hover:bg-gray-800 rounded-lg transition shrink-0"
-                                                title="Options"
-                                            >
-                                                <svg
-                                                    class="w-5 h-5"
-                                                    fill="none"
-                                                    stroke="currentColor"
-                                                    viewBox="0 0 24 24"
-                                                >
-                                                    <path
-                                                        stroke-linecap="round"
-                                                        stroke-linejoin="round"
-                                                        stroke-width="2"
-                                                        d="M12 5v.01M12 12v.01M12 19v.01M12 6a1 1 0 110-2 1 1 0 010 2zm0 7a1 1 0 110-2 1 1 0 010 2zm0 7a1 1 0 110-2 1 1 0 010 2z"
-                                                    ></path>
-                                                </svg>
-                                            </button>
-                                        `
-                                }
-
-                            </div>
-
-                        </div>
-
-                    </div>
-
-                    <div class="mt-4">
-                        ${linkHtml}
-                    </div>
-
-                    <div class="grid grid-cols-3 gap-2 mt-4">
-
-                        <div class="rounded-lg bg-[#0a0e17] border border-gray-700/40 px-3 py-2">
-                            <p class="text-[10px] text-gray-600 uppercase tracking-wider">
-                                Views
-                            </p>
-                            <p class="text-sm font-bold text-gray-300 mt-0.5">
-                                ${formatViews(views)}
-                            </p>
-                        </div>
-
-                        <div class="rounded-lg bg-[#0a0e17] border border-gray-700/40 px-3 py-2">
-                            <p class="text-[10px] text-gray-600 uppercase tracking-wider">
-                                Earnings
-                            </p>
-                            <p class="text-sm font-bold text-emerald-400 mt-0.5">
-                                ${earnings}
-                            </p>
-                        </div>
-
-                        <div class="rounded-lg bg-[#0a0e17] border border-gray-700/40 px-3 py-2 flex items-center justify-center">
-                            ${statusHtml}
-                        </div>
-
-                    </div>
-
-                </div>
-            `;
+        function createMobileCard(file,index) {
+            const id=String(file.short_id || file.id || ""), safe=escapeHtml(id);
+            const deleted=isDeleted(file), sharing=isSharingEnabled(file);
+            const title=escapeHtml(getFileName(file)).replace(/([._-])/g,"$1<wbr>");
+            const size=formatSize(file);
+            const button=(action,style,label,icon,disabled=false)=>
+                `<button type="button" class="sc-${style}" data-sc-act="${action}" ${disabled||!id?'disabled':''}>${icon}${label}</button>`;
+            return `<article class="sc-file" data-sc-id="${safe}" data-file-index="${index}">
+                <div class="sc-title"><span class="sc-icon"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3H21V21H3ZM7 3V21M17 3V21M3 8H7M3 16H7M17 8H21M17 16H21M7 12H17"/></svg></span><h3>${title}</h3>
+                <input hidden type="checkbox" class="v4-file-check" aria-label="Select file" data-select-id="${safe}" onchange="v4ToggleFile(this)"></div>
+                <div class="sc-meta"><span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5H21V21H3ZM3 10H21M8 3V7M16 3V7"/></svg>${escapeHtml(formatDate(file))}</span>
+                ${size?'<span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 15L6 5H18L21 15V20H3ZM3 14H21M7 17H8"/></svg>'+escapeHtml(size)+'</span>':''}
+                <span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12Q12 -3 22 12Q12 27 2 12ZM15 12A3 3 0 1 1 9 12 3 3 0 0 1 15 12Z"/></svg>${formatViews(getViews(file))} views</span></div>
+                ${deleted?'<span>Deleted</span>':`<div class="sc-actions">
+                ${button('copy','blue','Copy link','<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 9H21V21H9ZM5 15H3V3H15V5"/></svg>',!sharing||!getFileLink(file))}
+                ${button('share','teal',sharing?'Stop sharing':'Enable sharing','<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 11L16 6M8 13L16 18M8 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0M22 5a3 3 0 1 1-6 0 3 3 0 1 1 6 0M22 19a3 3 0 1 1-6 0 3 3 0 1 1 6 0"/></svg>')}
+                ${button('edit','gold','Rename','<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 21l5-1L21 7l-4-4L4 16ZM14 6l4 4"/></svg>')}
+                ${button('delete','red','Delete','<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6H21M9 6V3H15V6M5 6L6 21H18L19 6M10 10V17M14 10V17"/></svg>')}</div>`}
+            </article>`;
         }
 
 
-        /* ============================================================
-           ACTION MENU
-           ============================================================ */
-
+        const scChoice=$("sc-choice"), scOptions=$("sc-options");
+        function scSortOpen(open){
+            scOptions.hidden=!open;
+            scChoice.setAttribute("aria-expanded",String(open));
+        }
+        scChoice.onclick=()=>scSortOpen(scOptions.hidden);
+        scOptions.onclick=e=>{
+            const b=e.target.closest('[data-order]');
+            if(!b)return;
+            for(const item of scOptions.children)item.setAttribute('aria-pressed',String(item===b));
+            scChoice.firstElementChild.textContent=b.textContent;
+            $('sortSelect').value=b.dataset.order;
+            scSortOpen(false);scChoice.focus();currentPage=1;applyFilters();
+        };
+        document.addEventListener('click',e=>{if(!e.target.closest('#sc-sort'))scSortOpen(false)});
+        document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!scOptions.hidden){scSortOpen(false);scChoice.focus()}});
+        function scBytes(f){
+            const m=String(f.file_size??f.size??'').trim().match(/^([0-9.]+)\s*([kmgtp]?)i?b?$/i);
+            return m?(Number(m[1])||0)*1024**' kmgtp'.indexOf(m[2].toLowerCase()||' '):0;
+        }
+        const scBusy=new Set();
+        $('mobileFiles').addEventListener('click',async e=>{
+            const card=e.target.closest('[data-sc-id]');
+            if(!card||v4BulkBusy)return;
+            const id=card.dataset.scId,file=findFileById(id);
+            if(!file||isDeleted(file))return;
+            if(v4SelectionVisible()){
+                if(!e.target.closest('input,button'))card.querySelector('input').click();
+                return;
+            }
+            const b=e.target.closest('[data-sc-act]');
+            if(!b||b.disabled)return;
+            const action=b.dataset.scAct;
+            if(action==='copy')return copyFileLinkById(id,b);
+            if(v4SupportReadOnly||scBusy.has(id))return;
+            if(action==='edit')return openRenameModal(file);
+            if(action==='delete')return openDeleteModal(file);
+            if(action==='share'){
+                scBusy.add(id);b.disabled=true;
+                try{await toggleFileSharing(file)}finally{scBusy.delete(id);b.disabled=false}
+            }
+        });
         function openActionMenu(fileId, button, event) {
             if(v4SupportReadOnly){showToast("error","Read-only admin view","Return to Admin before changing files.");return;}
 
