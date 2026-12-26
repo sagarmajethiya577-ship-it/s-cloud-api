@@ -1,6 +1,6 @@
 // Server rendering for the Manage Files page. Keep row/card helpers in sync with public/files.html.
 const FILES_PER_PAGE = 10;
-const fields = ['id','short_id','file_name','name','mime_type','file_type','file_size','size','views','view_count','status','sharing_enabled','created_at','updated_at','earnings','earning','total_earnings'];
+const fields = ['processing','id','short_id','file_name','name','mime_type','file_type','file_size','size','views','view_count','status','sharing_enabled','created_at','updated_at','earnings','earning','total_earnings'];
 function projectFiles(rows) {
     if (!Array.isArray(rows)) throw new Error('Invalid file list');
     return rows.map(row => {
@@ -191,19 +191,23 @@ function initialMarkup(files, origin) {
         function createMobileCard(file,index) {
             const id=String(file.short_id || file.id || ""), safe=escapeHtml(id);
             const deleted=isDeleted(file), sharing=isSharingEnabled(file);
+            const stage=['ready','pending','repair','processing','repairing','private'].includes(file.processing)?file.processing:'pending';
+            const label={ready:'Ready',pending:'Pending',processing:'Processing',repairing:'Re-processing',repair:'Needs repair',private:'Private'}[stage];
+            const lock=['ready','private','processing','repairing'].includes(stage);
             const title=escapeHtml(getFileName(file)).replace(/([._-])/g,"$1<wbr>");
             const size=formatSize(file);
             const button=(action,style,label,icon,disabled=false)=>
-                `<button type="button" class="sc-${style}" data-sc-act="${action}" ${disabled||!id?'disabled':''}>${icon}${label}</button>`;
+                `<button type="button" class="sc-${style}" data-sc-act="${action}" ${disabled||!id?'disabled data-locked':''}>${icon}${label}</button>`;
             return `<article class="sc-file" data-sc-id="${safe}" data-file-index="${index}">
                 <div class="sc-title"><span class="sc-icon"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3H21V21H3ZM7 3V21M17 3V21M3 8H7M3 16H7M17 8H21M17 16H21M7 12H17"/></svg></span><h3>${title}</h3>
                 <input hidden type="checkbox" class="v4-file-check" aria-label="Select file" data-select-id="${safe}" onchange="v4ToggleFile(this)"></div>
+                <div class="sc-stage"><span class="sc-tag sc-tag-${stage}">${label}</span></div>
                 <div class="sc-meta"><span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5H21V21H3ZM3 10H21M8 3V7M16 3V7"/></svg>${escapeHtml(formatDate(file))}</span>
                 ${size?'<span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 15L6 5H18L21 15V20H3ZM3 14H21M7 17H8"/></svg>'+escapeHtml(size)+'</span>':''}
                 <span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12Q12 -3 22 12Q12 27 2 12ZM15 12A3 3 0 1 1 9 12 3 3 0 0 1 15 12Z"/></svg>${formatViews(getViews(file))} views</span></div>
                 ${deleted?'<span>Deleted</span>':`<div class="sc-actions">
                 ${button('copy','blue','Copy link','<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 9H21V21H9ZM5 15H3V3H15V5"/></svg>',!sharing||!getFileLink(file))}
-                ${button('share','teal',sharing?'Stop sharing':'Enable sharing','<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 11L16 6M8 13L16 18M8 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0M22 5a3 3 0 1 1-6 0 3 3 0 1 1 6 0M22 19a3 3 0 1 1-6 0 3 3 0 1 1 6 0"/></svg>')}
+                ${button('repair','teal','Repair','<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11a9 9 0 0 1 15-5l3 3m0-6v6h-6M21 13A9 9 0 0 1 6 18l-3-3m0 6v-6h6"/></svg>',lock)}
                 ${button('edit','gold','Rename','<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 21l5-1L21 7l-4-4L4 16ZM14 6l4 4"/></svg>')}
                 ${button('delete','red','Delete','<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6H21M9 6V3H15V6M5 6L6 21H18L19 6M10 10V17M14 10V17"/></svg>')}</div>`}
             </article>`;

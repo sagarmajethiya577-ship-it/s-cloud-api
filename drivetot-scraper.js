@@ -78,8 +78,9 @@ function durableDrivetotResult(response, data, parsed) {
     const hasAcceptance = objects.some(x => x.share_id || x.id || x.download_url || x.url ||
         x.success === true || x.accepted === true || x.exists === true ||
         /^(success|ok|accepted|pending|processing|queued|created|completed)$/i.test(String(x.status || "")));
-    if (response.ok && /^[A-Za-z0-9_-]{4,200}$/.test(String(data?.share_id || ""))) {
-        return {share_id: String(data.share_id)};
+    const saved=objects.find(x=>/^[A-Za-z0-9_-]{4,200}$/.test(String(x.share_id||"")));
+    if (response.ok && saved) {
+        return {share_id: String(saved.share_id)};
     }
     const errors = [typeof data === "string" ? data : null,
         ...objects.flatMap(x => [x.error, x.error?.code, x.error?.reason,
@@ -105,7 +106,7 @@ function durableDrivetotResult(response, data, parsed) {
             failureKind = "auth";
         }
     }
-    return {failureKind, httpStatus: status};
+    return {failureKind, httpStatus: status, accepted:hasAcceptance};
 }
 
 export async function uploadToDrivetot(fileId, env, options = {}) {
@@ -119,6 +120,7 @@ export async function uploadToDrivetot(fileId, env, options = {}) {
 
     for (let cycle = 0; cycle < cycles; cycle++) {
         for (let offset = 0; offset < keys.length; offset++) {
+            if(options.pinKey && offset>0)break;
             const keyIndex = (start + offset) % keys.length;
             const apiKey = keys[keyIndex];
             try {
@@ -137,9 +139,10 @@ export async function uploadToDrivetot(fileId, env, options = {}) {
                 const result = durableDrivetotResult(response, data, parsed);
                 if (result.share_id) {
                     console.info(`[DRIVETOT] Upload accepted with key slot ${keyIndex + 1}/${keys.length}`);
-                    return options.singleAttempt ? result : data;
+                    return options.singleAttempt ? result : {...data,share_id:result.share_id};
                 }
                 lastResult = result;
+                if(options.pinKey)return result;
 
                 if (["quota", "rate_limit", "auth"].includes(result.failureKind)) {
                     // A rejected submission is safe to re-send with an alternate key.

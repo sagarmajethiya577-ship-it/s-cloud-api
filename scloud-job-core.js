@@ -128,7 +128,7 @@ function parseJobDriveId(url) {
 }
 
 // Recover a previously accepted share only when the Drive ID matches.
-async function lookupDriveTotShare(driveId, onResponse) {
+async function lookupDriveTotShare(driveId, onResponse, timeout=4000) {
   try {
     const response = await fetch('https://drivetot.website/v1/api/file/info/fileid/' + encodeURIComponent(driveId), {
       cache: 'no-store', redirect: 'manual', signal: AbortSignal.timeout(4000)
@@ -147,6 +147,35 @@ async function lookupDriveTotShare(driveId, onResponse) {
     }
   } catch { /* If lookup is unavailable, keep the original retry behavior. */ }
   return null;
+}
+
+// One upload event, one key slot, three bounded submissions. Cron is separate.
+export async function initialDriveTot(driveId,env,deadline=Date.now()+23000,previous=false,notify=()=>{}){
+  let blocked=false, result={failureKind:'uncertain'};
+  const observe=response=>{
+    notify(response);
+    if(response.status===429||retryAfterDeadline(response))blocked=true;
+  };
+  const remaining=()=>deadline-Date.now();
+  for(let n=0;n<3;n++){
+    if(n){
+      const delay=n*750;
+      if(remaining()<delay+1200)break;
+      await new Promise(resolve=>setTimeout(resolve,delay));
+    }
+    if(previous||n){
+      if(remaining()<1000)break;
+      const found=await lookupDriveTotShare(driveId,observe,Math.min(2400,remaining()));
+      if(found?.share_id||found?.failureKind==='rate_limit')return found;
+      if(blocked||result.accepted)break;
+    }
+    if(remaining()<800)break;
+    result=await uploadToDrivetot(driveId,env,{singleAttempt:true,pinKey:true,
+      signal:AbortSignal.timeout(Math.min(5100,remaining())),onResponse:observe});
+    if(result.share_id||blocked||['auth','rate_limit','quota'].includes(result.failureKind)||
+       [401,403,429].includes(result.httpStatus))break;
+  }
+  return result;
 }
 
 async function markJob(env, fileId, provider, token, state, error = null, availableAt = null) {
@@ -269,8 +298,11 @@ export async function executeScloudMirrorJob(fileId, provider, env, uploadPolicy
           throw new Error("No DRIVETOT_API_KEY / numbered key secret configured");
         }
         beginOutbound();
-        const recovered = Number(claim.attempts) > 1 ? await lookupDriveTotShare(driveId, onResponse) : null;
-        const result = recovered ?? await uploadToDrivetot(driveId, env, {singleAttempt:true,...requestOptions()});
+        const quick=options.fastStart||options.ownerRepair;
+        const recovered=!quick&&Number(claim.attempts)>1?await lookupDriveTotShare(driveId,onResponse):null;
+        const result=quick
+          ? await initialDriveTot(driveId,env,options.deadline??now+23000,Number(claim.attempts)>1||!!options.ownerRepair,onResponse)
+          : recovered??await uploadToDrivetot(driveId,env,{singleAttempt:true,...requestOptions()});
         responseReceived();
         if (!result?.share_id || !/^[A-Za-z0-9_-]{4,200}$/.test(String(result.share_id))) {
           const kind = result?.failureKind === "quota" ? "quota" : result?.failureKind === "rate_limit" ? "rate_limit" : "uncertain";

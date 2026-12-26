@@ -6,6 +6,7 @@ import {
     hasCronMirrorJobs,
     healScloudMirrorJobs,
     executeScloudMirrorJob,
+    initialDriveTot,
     reconcileScloudJobs,
     executeScloudCleanupJob
 } from "./scloud-job-core.js";
@@ -2281,6 +2282,63 @@ async function prepareFastLinks(shortId, env) {
     return job;
 }
 
+function scHasUrl(v) {
+    return typeof v==='string' && /^https:\/\/drivetot\.website\/[A-Za-z0-9_-]{4,200}(?:[/?#]|$)/i.test(v);
+}
+function scStage(f) {
+    if(f.status!=='active'||Number(f.sharing_enabled??1)===0)return 'private';
+    if(scHasUrl(f.drivetot_url))return 'ready';
+    if(f.mirror_state==='running')return 'processing';
+    if(f.mirror_state==='repairing')return 'repairing';
+    if(f.mirror_state==='queued')return 'pending';
+    return 'repair';
+}
+function scJobColumn(env){
+    if(String(env.SCLOUD_JOBS_ENABLED).toLowerCase()!=='true')return 'NULL AS mirror_state';
+    return `CASE WHEN COALESCE(f.drivetot_url,'') NOT LIKE 'https://drivetot.website/_%'
+      THEN (SELECT CASE WHEN j.state IN ('queued','running') AND j.last_error='Owner repair'
+                         THEN 'repairing' ELSE j.state END
+            FROM scloud_mirror_jobs j WHERE j.file_id=f.short_id AND j.provider='drivetot')
+      END AS mirror_state`;
+}
+async function repairFile(env,owner,id,reply,ctx,checkOnly=false){
+    const fail=(message,status)=>reply({status:'error',message},status);
+    if(String(env.SCLOUD_JOBS_ENABLED).toLowerCase()!=='true')return fail('Background jobs are disabled.',503);
+    const read=()=>env.DB.prepare(`SELECT f.*, ${scJobColumn(env)} FROM files f
+        WHERE f.short_id=? AND f.user_id=? AND f.status='active'
+        AND COALESCE(f.sharing_enabled,1)<>0 LIMIT 1`).bind(id,owner).first();
+    const ok=(processing,message)=>reply({status:'success',processing,message});
+    const f=await read();
+    if(!f)return fail('File not available.',404);
+    if(checkOnly)return ok(scStage(f),'Status');
+    if(scStage(f)==='ready')return ok('ready','DriveTot link already saved.');
+    if(['processing','repairing'].includes(scStage(f)))return ok(scStage(f),'Already in progress.');
+    if(!f.drive_url)return fail('Source link missing.',409);
+    if(![null,undefined,'','Not Found'].includes(f.drivetot_url))return fail('Unexpected saved link. Please contact support.',409);
+    const now=Date.now();
+    // One guarded write. A queued Cron retry keeps its original deadline.
+    const accepted=await env.DB.prepare(`INSERT INTO scloud_mirror_jobs(file_id,provider,state,available_at,last_error)
+        SELECT short_id,'drivetot','queued',?,'Owner repair' FROM files
+        WHERE short_id=? AND user_id=? AND status='active' AND COALESCE(sharing_enabled,1)<>0
+          AND COALESCE(drivetot_url,'') IN ('','Not Found')
+        ON CONFLICT(file_id,provider) DO UPDATE SET state='queued',last_error='Owner repair',
+          attempts=CASE WHEN attempts>=6 THEN 5 ELSE attempts END,updated_at=CURRENT_TIMESTAMP
+        WHERE state IN ('queued','paused','review','safe_review','done')
+          AND (state='queued' OR available_at<=?) AND COALESCE(last_error,'')<>'Owner repair'
+        RETURNING available_at`).bind(now,id,owner,now).first();
+    if(!accepted){
+        const fresh=await read();
+        if(!fresh)return fail('File not available.',404);
+        const stage=scStage(fresh);
+        if(stage==='repair')return fail('Repair not due yet or job cancelled. Try again later.',409);
+        return ok(stage,stage==='ready'?'DriveTot link already saved.':'Already scheduled.');
+    }
+    const due=Number(accepted.available_at);
+    if(due<=now)ctx.waitUntil(executeScloudMirrorJob(id,'drivetot',env,getMirrorUploadPolicy,syncDownloadMetadata,
+        {publicEntry:true,ownerRepair:true}).catch(e=>console.error('[Repair]',e?.name)));
+    return ok('repairing',due>now?'Repair queued. Retry in about '+Math.ceil((due-now)/60000)+' min.':'Repair accepted.');
+}
+
 async function filesForUser(env, userId) {
     const {
         results
@@ -2288,7 +2346,7 @@ async function filesForUser(env, userId) {
         await env.DB
             .prepare(
                 `SELECT
-                    f.*,
+                    f.*, ${scJobColumn(env)},
                     COALESCE(
                         SUM(
                             CASE
@@ -2311,7 +2369,11 @@ async function filesForUser(env, userId) {
                 userId
             )
             .all();
-    return results;
+    return results.map(row=>{
+        const processing=scStage(row);
+        delete row.mirror_state;
+        return {...row,processing};
+    });
 }
 
 async function dashboardResponse(env, currentUser, url, corsHeaders) {
@@ -5949,7 +6011,7 @@ export default {
             url.pathname ===
                 "/api/delete" ||
             url.pathname ===
-                "/api/sharing" ||
+                "/api/repair" ||
             url.pathname ===
                 "/api/upload" ||
             url.pathname ===
@@ -6275,106 +6337,19 @@ export default {
 
 
         // ==================================================
-        // 7. TOGGLE PUBLIC SHARING
-        // ==================================================
-
-        if (
-            url.pathname === "/api/sharing" &&
-            request.method === "POST"
-        ) {
-            try {
-                const body = await request.json();
-                const fileId = body.file_id || body.id || body.short_id;
-                const enabled = body.enabled;
-
-                if (!fileId || typeof enabled !== "boolean") {
-                    return new Response(JSON.stringify({
-                        status: "error",
-                        message: "File ID and sharing state are required."
-                    }), {
-                        status: 400,
-                        headers: { ...corsHeaders, ...jsonHeaders() }
-                    });
-                }
-
-                // Add the field lazily so existing D1 databases migrate safely.
-                // Existing files default to sharing ON; no earning/view history is changed.
-                try {
-                    await env.DB.prepare(
-                        "ALTER TABLE files ADD COLUMN sharing_enabled INTEGER NOT NULL DEFAULT 1"
-                    ).run();
-                } catch (schemaError) {
-                    const schemaMessage = String(schemaError?.message || schemaError);
-                    if (!/duplicate column name|already exists/i.test(schemaMessage)) {
-                        throw schemaError;
-                    }
-                }
-
-                const result = await env.DB.prepare(
-                    `UPDATE files
-                     SET sharing_enabled = ?,
-                         updated_at = CURRENT_TIMESTAMP
-                     WHERE (id = ? OR short_id = ?)
-                       AND user_id = ?
-                       AND COALESCE(status, '') != 'deleted'`
-                ).bind(
-                    enabled ? 1 : 0,
-                    fileId,
-                    fileId,
-                    currentUser.id
-                ).run();
-                {
-                    const downloadSyncRecord =
-                        await env.DB
-                            .prepare(
-                                "SELECT * FROM files WHERE (id = ? OR short_id = ?) LIMIT 1"
-                            )
-                            .bind(
-                                fileId,
-                                fileId
-                            )
-                            .first();
-    
-                    if (downloadSyncRecord) {
-                        await syncDownloadMetadata(
-                            downloadSyncRecord,
-                            env
-                        );
-                    }
-                }
-
-                if ((result.meta?.changes ?? 0) === 0) {
-                    return new Response(JSON.stringify({
-                        status: "error",
-                        message: "File not found."
-                    }), {
-                        status: 404,
-                        headers: { ...corsHeaders, ...jsonHeaders() }
-                    });
-                }
-
-                return new Response(JSON.stringify({
-                    status: "success",
-                    enabled,
-                    message: enabled ? "Sharing enabled." : "Sharing disabled."
-                }), {
-                    status: 200,
-                    headers: { ...corsHeaders, ...jsonHeaders() }
-                });
-            } catch (error) {
-                console.error("Sharing toggle error:", error);
-                return new Response(JSON.stringify({
-                    status: "error",
-                    message: error.message || "Unable to update sharing."
-                }), {
-                    status: 500,
-                    headers: { ...corsHeaders, ...jsonHeaders() }
-                });
-            }
+        // Repair only the signed-in owner's file.
+        if(url.pathname==='/api/repair'){
+            if(request.method!=='POST')return jsonResponse({status:'error'},405);
+            if(currentUser.support_read_only||request.headers.get('Origin')!==url.origin||
+               request.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()!=='application/json')
+                return jsonResponse({status:'error',message:'Access denied.'},403);
+            const body=await request.json().catch(()=>null);
+            const id=body?.file_id;
+            if(typeof id!=='string'||!/^[A-Za-z0-9_-]{6,128}$/.test(id))return jsonResponse({status:'error',message:'Invalid file ID.'},400);
+            try{return await repairFile(env,currentUser.id,id,jsonResponse,ctx,body.checkOnly===true)}
+            catch(err){console.error('[Repair]',err?.name);return jsonResponse({status:'error',message:'Refresh to check the latest status.'},503)}
         }
 
-
-        // ==================================================
         // 8. PERMANENT DELETE FROM FILES (preserve financial history)
         // ==================================================
         if (url.pathname === '/api/delete' && request.method === 'POST') {
@@ -7493,7 +7468,7 @@ export default {
                             );
 
                             const drivetotResult =
-                                await uploadToDrivetot(
+                                await initialDriveTot(
                                     scloudFileId,
                                     env
                                 );
@@ -7627,7 +7602,7 @@ export default {
                     const initialProviders = ["pdlink", "toxcloud", "drivetot"].filter(provider =>
                         provider === "drivetot" || registrationPolicy?.[provider]);
                     const fastStart = Promise.allSettled(initialProviders.map(async provider => {
-                        const result = await executeScloudMirrorJob(shortId, provider, env, getMirrorUploadPolicy, syncLatest, {fastStart:true});
+                        const result = await executeScloudMirrorJob(shortId, provider, env, getMirrorUploadPolicy, syncLatest, {fastStart:true,deadline:dispatchStartedAt+23000});
                         // A quick read-only extraction attempt if Drivetot is ready
                         // early; no extra upload. Slow responses remain with Cron.
                         if (provider === "drivetot" && result.state === "done" && Date.now()-dispatchStartedAt < 8000) {

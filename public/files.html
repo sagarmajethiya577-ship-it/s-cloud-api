@@ -572,6 +572,11 @@
 @media(max-width:1130px){.sc-actions{grid-template-columns:1fr 1fr}}
 @media(max-width:800px){#mobileFiles{grid-template-columns:1fr;gap:13px}.sc-file{padding:15px}.sc-title h3{font-size:15px}.sc-icon{width:36px;height:36px}.sc-title{gap:10px}.sc-meta{justify-content:space-between;gap:5px;padding:14px 0}.page-controls{flex-wrap:wrap}.page-controls>.relative:first-child{flex:1 0 100%}#sc-sort{flex:1}#sc-options{left:0;right:auto}.sc-actions button{min-height:43px}}
 @media(max-width:380px){.sc-meta{font-size:11px}.sc-meta svg{width:13px}.sc-meta span{gap:3px}}
+
+.sc-stage{margin:12px 0 -5px}.sc-tag{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:24px;font-size:11px;font-weight:600;line-height:1.5;color:#b9c6dc;background:#253449}
+.sc-tag:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.sc-tag-ready{color:#58e8bd;background:#103831}.sc-tag-processing{color:#79ccff;background:#153454}
+.sc-tag-repairing{color:#c8b4ff;background:#362858}.sc-tag-pending{color:#ffcf79;background:#392f21}.sc-tag-repair{color:#ff9cac;background:#412533}
 </style>
 </head>
 
@@ -864,7 +869,7 @@
                 </div>
 
                 <p class="text-gray-400 text-sm">
-                    View, edit, and track the performance of your uploaded files.
+                    Ready means DriveTot has returned a share ID. Refresh to check progress.
                 </p>
             </div>
 
@@ -1074,8 +1079,6 @@
     <button type="button" id="v4SelectAll" data-v4-select="all" aria-pressed="false" title="All your files, including other pages and files outside the current search" class="px-3 py-2 rounded-lg text-xs font-medium border border-gray-700 bg-[#0a0e17] hover:border-cyan-500/50 disabled:opacity-40 disabled:cursor-not-allowed" onclick="v4Select('all')">Select all files</button>
     <span id="v4SelectedCount" class="text-xs text-cyan-400 font-semibold mr-2" aria-live="polite">0 selected</span>
     <button type="button" data-v4-action="links" disabled class="px-3 py-2 rounded-lg text-xs font-medium border border-gray-700 bg-[#0a0e17] hover:border-cyan-500/50 disabled:opacity-40 disabled:cursor-not-allowed text-cyan-400" onclick="v4ShowLinks()">Bulk links</button>
-    <button type="button" data-v4-action="on" disabled class="px-3 py-2 rounded-lg text-xs font-medium border border-gray-700 bg-[#0a0e17] hover:border-cyan-500/50 disabled:opacity-40 disabled:cursor-not-allowed text-emerald-400" onclick="v4ConfirmAction('on')">Sharing ON</button>
-    <button type="button" data-v4-action="off" disabled class="px-3 py-2 rounded-lg text-xs font-medium border border-gray-700 bg-[#0a0e17] hover:border-cyan-500/50 disabled:opacity-40 disabled:cursor-not-allowed" onclick="v4ConfirmAction('off')">Sharing OFF</button>
     <button type="button" data-v4-action="delete" disabled class="px-3 py-2 rounded-lg text-xs font-medium border border-gray-700 bg-[#0a0e17] hover:border-cyan-500/50 disabled:opacity-40 disabled:cursor-not-allowed text-red-400" onclick="v4ConfirmAction('delete')">Bulk delete</button>
 </div>
             <div id="mobileFiles"></div>
@@ -1126,29 +1129,6 @@
                     ></path>
                 </svg>
                 Rename
-            </button>
-
-            <div class="border-t border-gray-700/50"></div>
-
-            <button
-                id="actionSharing"
-                type="button"
-                class="w-full flex items-center gap-2 px-4 py-2.5 text-sm text-cyan-300 hover:bg-gray-800 hover:text-cyan-200 transition text-left"
-            >
-                <svg
-                    class="w-4 h-4"
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                >
-                    <path
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        stroke-width="2"
-                        d="M12 16v-4m0 0V8m0 4h4m-4 0H8m12-1a8 8 0 11-16 0 8 8 0 0116 0z"
-                    ></path>
-                </svg>
-                <span id="actionSharingLabel">Turn Sharing Off</span>
             </button>
 
             <div class="border-t border-gray-700/50"></div>
@@ -1472,7 +1452,7 @@
             for(const id of v4Selected) if(!existing.has(id)) v4Selected.delete(id);
             const visible=v4SelectionVisible();
             for(const id of ['filesContent','mobileFiles'])$(id).classList.toggle('sc-selecting',visible);
-            document.querySelectorAll('[data-sc-act]:not([data-sc-act="copy"])').forEach(b=>b.disabled=v4SupportReadOnly||v4BulkBusy||!b.closest('[data-sc-id]').dataset.scId);
+            document.querySelectorAll('[data-sc-act]:not([data-sc-act="copy"])').forEach(b=>b.disabled=v4SupportReadOnly||v4BulkBusy||b.hasAttribute("data-locked")||scBusy.has(b.closest("[data-sc-id]").dataset.scId)||!b.closest('[data-sc-id]').dataset.scId);
             document.querySelectorAll('.v4-file-check').forEach(c=>{
                 c.checked=v4Selected.has(c.dataset.selectId);
                 c.hidden=!visible||!existing.has(c.dataset.selectId);
@@ -1505,20 +1485,20 @@
             }
             v4UpdateSelection();
         }
-        function v4ShowLinks(){const files=v4SelectedFiles().filter(f=>isSharingEnabled(f)&&getFileLink(f)); if(!files.length){showToast('error','No Active Links','Turn sharing on for selected files first.');return;} $('v4BulkLinks').value=files.map(getFileLink).join('\n');$('v4BulkLinksTitle').textContent=files.length+' active links • '+(v4Selected.size-files.length)+' skipped';$('v4BulkModal').classList.remove('hidden');$('v4BulkModal').classList.add('flex');}
+        function v4ShowLinks(){const files=v4SelectedFiles().filter(f=>isSharingEnabled(f)&&getFileLink(f)); if(!files.length){showToast('error','No Active Links','No accessible links selected.');return;} $('v4BulkLinks').value=files.map(getFileLink).join('\n');$('v4BulkLinksTitle').textContent=files.length+' active links • '+(v4Selected.size-files.length)+' skipped';$('v4BulkModal').classList.remove('hidden');$('v4BulkModal').classList.add('flex');}
         function v4CloseLinks(){$('v4BulkModal').classList.add('hidden');$('v4BulkModal').classList.remove('flex');}
         async function v4CopyLinks(){const ok=await copyText($('v4BulkLinks').value);showToast(ok?'success':'error',ok?'Links Copied':'Copy Failed',ok?'Selected links copied.':'Select and copy the text manually.');}
-        function v4ConfirmAction(action){if(v4SupportReadOnly||v4BulkBusy||!v4Selected.size)return;const modal=$('v4ConfirmModal'); $('v4ConfirmText').textContent=action==='delete'?`Permanently delete ${v4Selected.size} selected files?`:`Turn sharing ${action==='on'?'ON':'OFF'} for ${v4Selected.size} selected files?`; $('v4ConfirmButton').onclick=()=>{v4CloseConfirm();v4BulkAction(action);};modal.classList.remove('hidden');modal.classList.add('flex');}
+        function v4ConfirmAction(action){if(action!=="delete")return;if(v4SupportReadOnly||v4BulkBusy||!v4Selected.size)return;const modal=$('v4ConfirmModal'); $('v4ConfirmText').textContent=`Permanently delete ${v4Selected.size} selected files?`; $('v4ConfirmButton').onclick=()=>{v4CloseConfirm();v4BulkAction(action);};modal.classList.remove('hidden');modal.classList.add('flex');}
         function v4CloseConfirm(){$('v4ConfirmModal').classList.add('hidden');$('v4ConfirmModal').classList.remove('flex');}
-        async function v4BulkAction(action){
+        async function v4BulkAction(action){if(action!=="delete")return;
             if(v4SupportReadOnly||v4BulkBusy)return;const files=v4SelectedFiles();if(!files.length)return;
             v4BulkBusy=true;v4UpdateSelection();let done=0,failed=0;
             try {
                 // Sequential owner-checked calls preserve existing D1/download sync behavior.
                 for(const file of files){const id=v4Id(file);try{
-                    const res=await fetch(action==='delete'?'/api/delete':'/api/sharing',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify(action==='delete'?{id,file_id:id}:{file_id:id,enabled:action==='on'})});
+                    const res=await fetch('/api/delete',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,file_id:id})});
                     const data=await res.json();if(!res.ok||data.status!=='success')throw new Error(data.message||'Failed');
-                    done++;v4Selected.delete(id);if(action==='delete')allFiles=allFiles.filter(f=>v4Id(f)!==id);else file.sharing_enabled=action==='on'?1:0;
+                    done++;v4Selected.delete(id);allFiles=allFiles.filter(f=>v4Id(f)!==id);
                 }catch(e){failed++;} $('v4SelectedCount').textContent=`Processed ${done+failed}/${files.length}`;}
                 showToast(failed?'error':'success','Bulk Action Complete',`${done} successful, ${failed} failed. Failed files remain selected.`);
             } finally {v4BulkBusy=false;applyFilters();v4UpdateSelection();}
@@ -2330,19 +2310,23 @@
         function createMobileCard(file,index) {
             const id=String(file.short_id || file.id || ""), safe=escapeHtml(id);
             const deleted=isDeleted(file), sharing=isSharingEnabled(file);
+            const stage=['ready','pending','repair','processing','repairing','private'].includes(file.processing)?file.processing:'pending';
+            const label={ready:'Ready',pending:'Pending',processing:'Processing',repairing:'Re-processing',repair:'Needs repair',private:'Private'}[stage];
+            const lock=['ready','private','processing','repairing'].includes(stage);
             const title=escapeHtml(getFileName(file)).replace(/([._-])/g,"$1<wbr>");
             const size=formatSize(file);
             const button=(action,style,label,icon,disabled=false)=>
-                `<button type="button" class="sc-${style}" data-sc-act="${action}" ${disabled||!id?'disabled':''}>${icon}${label}</button>`;
+                `<button type="button" class="sc-${style}" data-sc-act="${action}" ${disabled||!id?'disabled data-locked':''}>${icon}${label}</button>`;
             return `<article class="sc-file" data-sc-id="${safe}" data-file-index="${index}">
                 <div class="sc-title"><span class="sc-icon"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3H21V21H3ZM7 3V21M17 3V21M3 8H7M3 16H7M17 8H21M17 16H21M7 12H17"/></svg></span><h3>${title}</h3>
                 <input hidden type="checkbox" class="v4-file-check" aria-label="Select file" data-select-id="${safe}" onchange="v4ToggleFile(this)"></div>
+                <div class="sc-stage"><span class="sc-tag sc-tag-${stage}">${label}</span></div>
                 <div class="sc-meta"><span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5H21V21H3ZM3 10H21M8 3V7M16 3V7"/></svg>${escapeHtml(formatDate(file))}</span>
                 ${size?'<span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 15L6 5H18L21 15V20H3ZM3 14H21M7 17H8"/></svg>'+escapeHtml(size)+'</span>':''}
                 <span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12Q12 -3 22 12Q12 27 2 12ZM15 12A3 3 0 1 1 9 12 3 3 0 0 1 15 12Z"/></svg>${formatViews(getViews(file))} views</span></div>
                 ${deleted?'<span>Deleted</span>':`<div class="sc-actions">
                 ${button('copy','blue','Copy link','<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 9H21V21H9ZM5 15H3V3H15V5"/></svg>',!sharing||!getFileLink(file))}
-                ${button('share','teal',sharing?'Stop sharing':'Enable sharing','<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 11L16 6M8 13L16 18M8 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0M22 5a3 3 0 1 1-6 0 3 3 0 1 1 6 0M22 19a3 3 0 1 1-6 0 3 3 0 1 1 6 0"/></svg>')}
+                ${button('repair','teal','Repair','<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11a9 9 0 0 1 15-5l3 3m0-6v6h-6M21 13A9 9 0 0 1 6 18l-3-3m0 6v-6h6"/></svg>',lock)}
                 ${button('edit','gold','Rename','<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 21l5-1L21 7l-4-4L4 16ZM14 6l4 4"/></svg>')}
                 ${button('delete','red','Delete','<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6H21M9 6V3H15V6M5 6L6 21H18L19 6M10 10V17M14 10V17"/></svg>')}</div>`}
             </article>`;
@@ -2369,6 +2353,26 @@
             const m=String(f.file_size??f.size??'').trim().match(/^([0-9.]+)\s*([kmgtp]?)i?b?$/i);
             return m?(Number(m[1])||0)*1024**' kmgtp'.indexOf(m[2].toLowerCase()||' '):0;
         }
+        // Only follow an accepted repair, with bounded, read-only checks.
+        const scWatches=new Map();
+        async function scWatchRepair(id){
+            const token={};scWatches.set(id,token);
+            try {
+                for(const delay of [4000,8000,15000]){
+                    await new Promise(resolve=>setTimeout(resolve,delay));
+                    if(document.hidden||scWatches.get(id)!==token||!document.querySelector('#mobileFiles [data-sc-id="'+id+'"]'))return;
+                    const res=await fetch('/api/repair',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({file_id:id,checkOnly:true})});
+                    if(!res.ok)return;
+                    const data=await res.json(),file=findFileById(id);
+                    if(!file||scWatches.get(id)!==token||file.processing==='ready'||!data.processing)return;
+                    if(file.processing!==data.processing){
+                        file.processing=data.processing;
+                        if(!v4BulkBusy&&!v4SelectionVisible()&&!scBusy.size)renderFiles();
+                    }
+                    if(!['processing','repairing'].includes(data.processing))return;
+                }
+            }catch{}finally{if(scWatches.get(id)===token)scWatches.delete(id)}
+        }
         const scBusy=new Set();
         $('mobileFiles').addEventListener('click',async e=>{
             const card=e.target.closest('[data-sc-id]');
@@ -2386,9 +2390,20 @@
             if(v4SupportReadOnly||scBusy.has(id))return;
             if(action==='edit')return openRenameModal(file);
             if(action==='delete')return openDeleteModal(file);
-            if(action==='share'){
-                scBusy.add(id);b.disabled=true;
-                try{await toggleFileSharing(file)}finally{scBusy.delete(id);b.disabled=false}
+            if(action==='repair'){
+                scBusy.add(id);b.disabled=true;b.textContent='Checking…';
+                const tag=card.querySelector('.sc-tag');
+                tag.className='sc-tag sc-tag-processing';tag.textContent='Checking…';
+                try {
+                    const response=await fetch('/api/repair',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({file_id:id})});
+                    const data=await response.json();
+                    if(!response.ok||data.status!=='success')throw Error(data.message||'Refresh to check status.');
+                    const current=findFileById(id);
+                    if(current)current.processing=data.processing;
+                    if(data.processing==='repairing')scWatchRepair(id);
+                    showToast(data.processing==='ready'?'success':'info','Repair',data.message);
+                }catch(err){showToast('error','Repair',err.message||'Refresh to check status.')}
+                finally{scBusy.delete(id);renderFiles();}
             }
         });
         function openActionMenu(fileId, button, event) {
@@ -2415,13 +2430,6 @@
 
             closeActionMenu();
             activeActionFile = file;
-
-            const sharingLabel = $("actionSharingLabel");
-            if (sharingLabel) {
-                sharingLabel.textContent = isSharingEnabled(file)
-                    ? "Turn Sharing Off"
-                    : "Turn Sharing On";
-            }
 
             const rect =
                 button.getBoundingClientRect();
@@ -2525,7 +2533,7 @@
             const file = findFileById(fileId);
             if (!file) return;
             if (!isSharingEnabled(file) || isDeleted(file)) {
-                showToast("error", "Sharing Is Off", "Turn sharing on before sharing this link.");
+                showToast("error", "Private file", "This link is unavailable.");
                 return;
             }
             const link = getFileLink(file);
@@ -2813,71 +2821,6 @@
                     button.textContent =
                         originalText;
                 }
-            }
-        }
-
-
-        /* ============================================================
-           PUBLIC SHARING ON / OFF
-           ============================================================ */
-
-        async function toggleFileSharing(file = activeActionFile) {
-            closeActionMenu();
-
-            if (!file) return;
-
-            const fileId = file.short_id || file.id || "";
-            if (!fileId) {
-                showToast("error", "Sharing Update Failed", "File ID is missing.");
-                return;
-            }
-
-            const enabled = !isSharingEnabled(file);
-            const button = $("actionSharing");
-            const label = $("actionSharingLabel");
-            if (button) button.disabled = true;
-            if (label) label.textContent = enabled ? "Turning On..." : "Turning Off...";
-
-            try {
-                const response = await fetch("/api/sharing", {
-                    method: "POST",
-                    credentials: "include",
-                    headers: {
-                        "Content-Type": "application/json",
-                        "Accept": "application/json"
-                    },
-                    body: JSON.stringify({ file_id: fileId, enabled })
-                });
-
-                let data = {};
-                try { data = await response.json(); } catch { data = {}; }
-
-                if (response.status === 401) {
-                    window.location.href = "/";
-                    return;
-                }
-
-                if (!response.ok || data.status === "error") {
-                    throw new Error(data.message || "Unable to update sharing.");
-                }
-
-                const target = findFileById(fileId);
-                if (target) target.sharing_enabled = enabled ? 1 : 0;
-
-                applyFilters();
-                showToast(
-                    "success",
-                    enabled ? "Sharing Enabled" : "Sharing Disabled",
-                    enabled
-                        ? "The existing public link is active again."
-                        : "The public link is now blocked. Earnings history is unchanged."
-                );
-            } catch (error) {
-                console.error("toggleFileSharing:", error);
-                showToast("error", "Sharing Update Failed", error.message || "Unable to update sharing.");
-            } finally {
-                if (button) button.disabled = false;
-                if (label) label.textContent = enabled ? "Turn Sharing Off" : "Turn Sharing On";
             }
         }
 
@@ -3501,9 +3444,6 @@
                 const rename =
                     $("actionRename");
 
-                const sharingButton =
-                    $("actionSharing");
-
                 if (rename) {
                     rename.addEventListener(
                         "click",
@@ -3515,17 +3455,6 @@
                             openRenameModal(
                                 activeActionFile
                             );
-                        }
-                    );
-                }
-
-                if (sharingButton) {
-                    sharingButton.addEventListener(
-                        "click",
-                        function(event) {
-                            event.preventDefault();
-                            event.stopPropagation();
-                            toggleFileSharing(activeActionFile);
                         }
                     );
                 }
