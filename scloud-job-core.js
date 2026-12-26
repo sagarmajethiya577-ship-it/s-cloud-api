@@ -27,7 +27,6 @@ const nowMs = () => Date.now();
 // Each file/provider has a finite background budget. Existing attempt counts
 // are deliberately retained so old exhausted jobs need no bulk migration.
 const MAX_BACKGROUND_ATTEMPTS = 6;
-const DRIVE_ADD_LIMIT = 3;
 const FIRST_EXTRACT_DELAY = 45000;
 const visitCooldown = provider => provider === 'extract' ? 15*60000 : 60*60000;
 const backgroundBudget = `attempts < ${MAX_BACKGROUND_ATTEMPTS}`;
@@ -128,6 +127,28 @@ function parseJobDriveId(url) {
   return match[1];
 }
 
+// Recover a previously accepted share only when the Drive ID matches.
+async function lookupDriveTotShare(driveId, onResponse) {
+  try {
+    const response = await fetch('https://drivetot.website/v1/api/file/info/fileid/' + encodeURIComponent(driveId), {
+      cache: 'no-store', redirect: 'manual', signal: AbortSignal.timeout(4000)
+    });
+    onResponse(response);
+    if (response.status === 429 || (!response.ok && response.headers.has('Retry-After'))) {
+      return {failureKind:'rate_limit', httpStatus:response.status};
+    }
+    if (!response.ok) return null;
+    const json = await response.json();
+    const row = json?.data ?? json?.result ?? json;
+    const value = row?.share_id;
+    if (row?.file_id === driveId && (typeof value === 'string' || Number.isSafeInteger(value)) &&
+        /^[1-9][0-9]{3,39}$/.test(String(value))) {
+      return {share_id:String(value)};
+    }
+  } catch { /* If lookup is unavailable, keep the original retry behavior. */ }
+  return null;
+}
+
 async function markJob(env, fileId, provider, token, state, error = null, availableAt = null) {
   await env.DB.prepare(`UPDATE scloud_mirror_jobs
     SET state = ?, last_error = ?, available_at = COALESCE(?, available_at),
@@ -143,7 +164,6 @@ export async function executeScloudMirrorJob(fileId, provider, env, uploadPolicy
   // The queued extraction owns the first 45-second deadline now.
   if (provider === 'extract' && options.fastStart) return {state:'not_due'};
   const optional = optionalProvider(provider);
-  const cap = provider === 'drivetot' ? DRIVE_ADD_LIMIT : MAX_BACKGROUND_ATTEMPTS;
   // Cron can retry only durable failures; it cannot start untouched optional jobs.
   const token = crypto.randomUUID();
   const now = nowMs();
@@ -157,15 +177,10 @@ export async function executeScloudMirrorJob(fileId, provider, env, uploadPolicy
   const allowedStates = options.publicEntry
     ? visitorClaim
     : `${optional && !options.fastStart ? optionalRetryFilter : "state = 'queued'"} AND ${backgroundBudget}`;
-  // Retire older queued jobs that have already used the new budget.
-  if (provider === 'drivetot' && !options.fastStart) {
-    await env.DB.prepare(`UPDATE scloud_mirror_jobs SET state='review', updated_at=CURRENT_TIMESTAMP
-      WHERE file_id=? AND provider='drivetot' AND attempts>=? AND state='queued'`).bind(fileId,cap).run();
-  }
   const claim = await env.DB.prepare(`UPDATE scloud_mirror_jobs
     SET state = 'running', attempts = attempts + 1,
         lease_token = ?, lease_until = ?, updated_at = CURRENT_TIMESTAMP
-    WHERE file_id = ? AND provider = ? AND ${allowedStates} AND (provider <> 'drivetot' OR attempts < ${DRIVE_ADD_LIMIT}) AND ${publicRetryCondition}
+    WHERE file_id = ? AND provider = ? AND ${allowedStates} AND ${publicRetryCondition}
     RETURNING attempts, available_at, last_error`
   ).bind(token, now + 480000, fileId, provider, now).first();
   if (!claim) return { state: "not_due" };
@@ -177,12 +192,14 @@ export async function executeScloudMirrorJob(fileId, provider, env, uploadPolicy
   const onResponse = response => { providerRetryAfter = Math.max(providerRetryAfter,retryAfterDeadline(response)); };
   const requestOptions = () => ({signal:AbortSignal.timeout(options.fastStart || options.publicEntry ? 18000 : 45000),onResponse});
   const retryPlan = (attempts,kind,reason,minimum = retryDelay(attempts,kind)) => {
-    const exhausted = attempts >= cap;
+    if (provider === 'drivetot' && attempts === 2 && !['quota','rate_limit'].includes(kind)) {
+      minimum = 120000;
+    }
+    const exhausted = attempts >= MAX_BACKGROUND_ATTEMPTS;
     const delay = exhausted
       ? (kind === 'quota' || kind === 'rate_limit' ? Math.max(minimum,visitCooldown(provider)) : visitCooldown(provider))
       : minimum;
-    const normal = provider==='drivetot' && !exhausted && !['quota','rate_limit'].includes(kind);
-    const next = Math.max(nowMs()+(normal ? (attempts===1 ? 60000 : 120000) : delay),providerRetryAfter);
+    const next = Math.max(nowMs()+delay,providerRetryAfter);
     return {next,state:exhausted ? 'review' : 'queued',reason:reason+(providerRetryAfter>nowMs() ? RETRY_AFTER_MARKER : '')};
   };
   const beginOutbound = () => {
@@ -198,7 +215,7 @@ export async function executeScloudMirrorJob(fileId, provider, env, uploadPolicy
       return { state: "cancelled" };
     }
     if (options.publicEntry && (record.status !== 'active' || Number(record.sharing_enabled ?? 1) === 0)) {
-      await markJob(env,fileId,provider,token,Number(claim.attempts)>=cap?'review':'queued',claim.last_error,claim.available_at);
+      await markJob(env,fileId,provider,token,Number(claim.attempts)>=MAX_BACKGROUND_ATTEMPTS?'review':'queued',claim.last_error,claim.available_at);
       return {state:'not_public'};
     }
     // Drivetot/extract are independent of optional provider visibility.
@@ -252,13 +269,11 @@ export async function executeScloudMirrorJob(fileId, provider, env, uploadPolicy
           throw new Error("No DRIVETOT_API_KEY / numbered key secret configured");
         }
         beginOutbound();
-        const result = await uploadToDrivetot(driveId, env, {
-          singleAttempt:true, jobAttempt:Number(claim.attempts),
-          previousError:claim.last_error, ...requestOptions()
-        });
+        const recovered = Number(claim.attempts) > 1 ? await lookupDriveTotShare(driveId, onResponse) : null;
+        const result = recovered ?? await uploadToDrivetot(driveId, env, {singleAttempt:true,...requestOptions()});
         responseReceived();
         if (!result?.share_id || !/^[A-Za-z0-9_-]{4,200}$/.test(String(result.share_id))) {
-          const kind = result?.failureKind === "auth" ? "auth" : result?.failureKind === "quota" ? "quota" : result?.failureKind === "rate_limit" ? "rate_limit" : "uncertain";
+          const kind = result?.failureKind === "quota" ? "quota" : result?.failureKind === "rate_limit" ? "rate_limit" : "uncertain";
           const http = Number.isInteger(result?.httpStatus) ? result.httpStatus : "unknown";
           const reason = `Drivetot HTTP ${http}: ${kind}`;
           const attempts = Number(claim.attempts || 1);
@@ -379,7 +394,7 @@ export async function healScloudMirrorJobs(fileId, env, uploadPolicy, syncDownlo
   if (!record.toxcloud_url) wanted.push('toxcloud');
   let chosen = wanted.filter(p=>{
     const job = jobs.get(p);
-    return job && !(p==='drivetot' && Number(job.attempts)>=DRIVE_ADD_LIMIT) && (visitStates.has(job.state) || (p==='extract' && job.state==='done')) && Number(job.available_at)<=now;
+    return job && (visitStates.has(job.state) || (p==='extract' && job.state==='done')) && Number(job.available_at)<=now;
   });
   if (chosen.some(optionalProvider)) {
     // Avoid taking leases or writing rows on every visit while a mirror is OFF.
@@ -403,10 +418,10 @@ export async function reconcileScloudJobs(env, uploadPolicy, {maintenance=false}
   // Keep existing error information for extraction. Optional lease recovery
   // still uses the recognized durable failure marker for non-exhausted jobs.
   await env.DB.prepare(`UPDATE scloud_mirror_jobs
-    SET state=CASE WHEN attempts>= (CASE WHEN provider='drivetot' THEN ${DRIVE_ADD_LIMIT} ELSE ${MAX_BACKGROUND_ATTEMPTS} END) THEN 'review' ELSE 'queued' END,
+    SET state=CASE WHEN attempts>=${MAX_BACKGROUND_ATTEMPTS} THEN 'review' ELSE 'queued' END,
     last_error=CASE WHEN provider='extract' THEN last_error ELSE 'Lease expired; automatic retry scheduled' END,
     lease_token=NULL,lease_until=NULL,
-    available_at=CASE WHEN attempts>= (CASE WHEN provider='drivetot' THEN ${DRIVE_ADD_LIMIT} ELSE ${MAX_BACKGROUND_ATTEMPTS} END) THEN
+    available_at=CASE WHEN attempts>=${MAX_BACKGROUND_ATTEMPTS} THEN
       MAX(available_at, CASE WHEN provider='extract' THEN ? ELSE ? END)
       ELSE MAX(available_at, ?) END, updated_at=CURRENT_TIMESTAMP
     WHERE state='running' AND lease_until < ?`).bind(now+visitCooldown('extract'),now+visitCooldown('drivetot'),now+300000,now).run();

@@ -108,52 +108,23 @@ function durableDrivetotResult(response, data, parsed) {
     return {failureKind, httpStatus: status};
 }
 
-// A timed-out add may already have created a share. Only reuse an exact file match.
-async function recoverDriveShare(fileId, options) {
-    try {
-        const response = await fetch('https://drivetot.website/v1/api/file/info/fileid/' + encodeURIComponent(fileId), {
-            redirect:'manual', cache:'no-store', signal:AbortSignal.timeout(4000)
-        });
-        options.onResponse?.(response);
-        if (response.status === 429 || response.headers.has('retry-after')) {
-            return {failureKind:'rate_limit', httpStatus:response.status};
-        }
-        if (!response.ok) return null;
-        const data = await response.json();
-        const row = data?.data ?? data?.result ?? data;
-        const id = String(row?.share_id ?? '');
-        if (row?.file_id === fileId && /^[1-9][0-9]{3,39}$/.test(id) &&
-            (typeof row.share_id === 'string' || Number.isSafeInteger(row.share_id))) {
-            return {share_id:id};
-        }
-    } catch {}
-    return null;
-}
-
 export async function uploadToDrivetot(fileId, env, options = {}) {
     if (!fileId) throw new Error("Drivetot upload ke liye Google Drive File ID missing hai.");
     const keys = drivetotApiKeys(env);
-    const job = options.jobAttempt;
-    const rejected = /: (auth|quota|rate_limit)\b/.test(options.previousError || '');
-    if (job > 1 && !rejected) {
-        const found = await recoverDriveShare(fileId, options);
-        if (found) return found;
-    }
-    const start = (startingKeyIndex(String(fileId), keys.length) + (job && rejected ? job-1 : 0)) % keys.length;
+    const start = startingKeyIndex(String(fileId), keys.length);
     // With multiple keys, do a single bounded pass to avoid hammering the API.
     // With the original single key, preserve the old 4-attempt quota retry.
     const cycles = options.singleAttempt || keys.length > 1 ? 1 : 4;
     let lastResult = {failureKind: "uncertain", httpStatus: null};
 
     for (let cycle = 0; cycle < cycles; cycle++) {
-        for (let offset = 0; offset < (job ? 1 : keys.length); offset++) {
+        for (let offset = 0; offset < keys.length; offset++) {
             const keyIndex = (start + offset) % keys.length;
             const apiKey = keys[keyIndex];
             try {
                 const targetUrl =
                     `https://drivetot.website/v4/api/file/add/${encodeURIComponent(fileId)}?key=${encodeURIComponent(apiKey)}`;
                 const response = await fetch(targetUrl, {
-                    ...(job ? {cache:'no-store', redirect:'manual'} : {}),
                     method: "GET",
                     ...(options.signal ? {signal: options.signal} : {}),
                     headers: {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
@@ -164,11 +135,6 @@ export async function uploadToDrivetot(fileId, env, options = {}) {
                 try { data = JSON.parse(responseText); }
                 catch { parsed = false; data = {error: responseText}; }
                 const result = durableDrivetotResult(response, data, parsed);
-                if (job && result.share_id && (data?.file_id != null && data.file_id !== fileId ||
-                    !/^[1-9][0-9]{3,39}$/.test(result.share_id) ||
-                    typeof data.share_id === 'number' && !Number.isSafeInteger(data.share_id))) {
-                    return {failureKind:'uncertain', httpStatus:response.status};
-                }
                 if (result.share_id) {
                     console.info(`[DRIVETOT] Upload accepted with key slot ${keyIndex + 1}/${keys.length}`);
                     return options.singleAttempt ? result : data;
@@ -177,7 +143,7 @@ export async function uploadToDrivetot(fileId, env, options = {}) {
 
                 if (["quota", "rate_limit", "auth"].includes(result.failureKind)) {
                     // A rejected submission is safe to re-send with an alternate key.
-                    if (!job && offset + 1 < keys.length) {
+                    if (offset + 1 < keys.length) {
                         console.warn(`[DRIVETOT] Key slot ${keyIndex + 1}/${keys.length} rejected (${result.failureKind}); trying next slot.`);
                         continue;
                     }
