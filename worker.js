@@ -2984,6 +2984,31 @@ export default {
             }
         }
 
+        // Telegram Worker callback: final delivery only. No polling or visitor-triggered work.
+        if (url.pathname === "/__scloud_telegram/callback") {
+            const expected = String(env.SCLOUD_BRIDGE_SECRET || "").trim();
+            if (request.method !== "POST" || !/^[a-f0-9]{64}$/.test(expected) ||
+                !safeEqual(request.headers.get("Authorization") || "", "Bearer " + expected)) {
+                return jsonResponse({status:"error"},404);
+            }
+            try {
+                const body = await request.json();
+                const sid = String(body?.sid || "");
+                const source = String(body?.source || "");
+                const delivery = String(body?.delivery || "");
+                if (!/^[A-Za-z0-9_-]{6,128}$/.test(sid) ||
+                    !/^[A-Za-z0-9_-]{3,130}$/.test(source) ||
+                    !/^[a-f0-9]{32}$/.test(delivery))
+                    return jsonResponse({status:"error"},400);
+                const result = await env.DB.prepare(`UPDATE scloud_delivery61 SET state='ready',delivery=?,note='',lease='',due=0
+                    WHERE sid=? AND source=? AND EXISTS (SELECT 1 FROM files f WHERE f.short_id=scloud_delivery61.sid
+                    AND CAST(f.id AS TEXT)=scloud_delivery61.file_key AND f.gdflix_url=scloud_delivery61.original
+                    AND f.status='active' AND COALESCE(f.sharing_enabled,1)<>0)
+                    AND state IN ('queued','pending','ready') RETURNING sid`).bind(delivery,sid,source).first();
+                return jsonResponse({status:result?'accepted':'ignored'});
+            } catch (_) { return jsonResponse({status:"error"},400); }
+        }
+
         // V4 support mode never grants a target session or write privileges.
         if (getCookie(request,V4_SUPPORT_COOKIE)) {
             // Visiting the login page explicitly leaves support mode. The cookie
