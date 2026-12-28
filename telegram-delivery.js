@@ -58,10 +58,30 @@ async function processOne(env,row){
     return finish(job.tries>=7?'review':'queued','Enqueue network error',60000);
   }
 }
+async function backfillTelegram(env){
+  const db=env.DB;
+  await db.prepare(`CREATE TABLE IF NOT EXISTS scloud_tg_backfill61(slot INTEGER PRIMARY KEY CHECK(slot=1),last_id INTEGER NOT NULL DEFAULT 0)`).run();
+  await db.prepare(`INSERT OR IGNORE INTO scloud_tg_backfill61(slot,last_id) VALUES(1,0)`).run();
+  const state=await db.prepare(`SELECT last_id FROM scloud_tg_backfill61 WHERE slot=1`).first();
+  const rows=await db.prepare(`SELECT id,short_id,user_id,gdflix_url FROM files WHERE id>? ORDER BY id LIMIT 100`).bind(Number(state?.last_id||0)).all();
+  if(!rows.results?.length)return;
+  let last=Number(state?.last_id||0);
+  for(const row of rows.results){
+    last=Math.max(last,Number(row.id)||0);
+    if(!row.short_id||!allowed(env,row.user_id)||!row.gdflix_url)continue;
+    const source=slug(row.gdflix_url);if(!source)continue;
+    await db.prepare(`INSERT OR IGNORE INTO scloud_delivery61(sid,file_key,original,source,state,due)
+      SELECT short_id,CAST(id AS TEXT),gdflix_url,?,'queued',? FROM files
+      WHERE id=? AND short_id=? AND user_id=? AND gdflix_url=? AND status='active' AND COALESCE(sharing_enabled,1)<>0`)
+      .bind(source,Date.now(),row.id,row.short_id,row.user_id,row.gdflix_url).run();
+  }
+  await db.prepare(`UPDATE scloud_tg_backfill61 SET last_id=? WHERE slot=1`).bind(last).run();
+}
 export async function telegramTick(env){
   if(!env.SCLOUD_TELEGRAM_AUTO||env.SCLOUD_TELEGRAM_DISABLED==='1')return;
   if(!/^[a-f0-9]{64}$/.test(key(env)))return console.warn('[TG61] Invalid bridge secret');
   try{
+    await backfillTelegram(env);
     const q=await env.DB.prepare(`SELECT sid,source FROM scloud_delivery61 WHERE state='queued'
       AND due<=? ORDER BY due LIMIT 4`).bind(Date.now()).all();
     await Promise.all((q.results||[]).map(row=>processOne(env,row)));
