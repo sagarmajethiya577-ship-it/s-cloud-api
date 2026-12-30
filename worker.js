@@ -7725,7 +7725,7 @@ export default {
                     const initialProviders = ["pdlink", "toxcloud", "drivetot"].filter(provider =>
                         provider === "drivetot" || registrationPolicy?.[provider]);
                     const fastStart = Promise.allSettled(initialProviders.map(async provider => {
-                        const result = await executeScloudMirrorJob(shortId, provider, env, getMirrorUploadPolicy, syncLatest, {fastStart:true,deadline:dispatchStartedAt+23000});
+                        const result = await executeScloudMirrorJob(shortId, provider, env, getMirrorUploadPolicy, syncLatest, {fastStart:true,deadline:dispatchStartedAt+32000});
                         // A quick read-only extraction attempt if Drivetot is ready
                         // early; no extra upload. Slow responses remain with Cron.
                         if (provider === "drivetot" && result.state === "done" && Date.now()-dispatchStartedAt < 8000) {

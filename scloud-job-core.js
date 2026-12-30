@@ -149,31 +149,26 @@ async function lookupDriveTotShare(driveId, onResponse, timeout=4000) {
   return null;
 }
 
-// One upload event, one key slot, three bounded submissions. Cron is separate.
-export async function initialDriveTot(driveId,env,deadline=Date.now()+23000,previous=false,notify=()=>{}){
-  let blocked=false, result={failureKind:'uncertain'};
-  const observe=response=>{
-    notify(response);
-    if(response.status===429||retryAfterDeadline(response))blocked=true;
-  };
+// One upload event: four submissions using one selected key. Any no-link response
+// consumes an attempt; a valid share link is the only early-success exit.
+export async function initialDriveTot(driveId,env,deadline=Date.now()+32000,previous=false,notify=()=>{}){
+  let result={failureKind:'uncertain'};
+  const observe=response=>notify(response);
   const remaining=()=>deadline-Date.now();
-  for(let n=0;n<3;n++){
+  if(previous&&remaining()>1000){
+    const found=await lookupDriveTotShare(driveId,observe,Math.min(2400,remaining()));
+    if(found?.share_id)return found;
+  }
+  for(let n=0;n<4;n++){
     if(n){
       const delay=n*750;
-      if(remaining()<delay+1200)break;
+      if(remaining()<delay+800)break;
       await new Promise(resolve=>setTimeout(resolve,delay));
-    }
-    if(previous||n){
-      if(remaining()<1000)break;
-      const found=await lookupDriveTotShare(driveId,observe,Math.min(2400,remaining()));
-      if(found?.share_id||found?.failureKind==='rate_limit')return found;
-      if(blocked||result.accepted)break;
     }
     if(remaining()<800)break;
     result=await uploadToDrivetot(driveId,env,{singleAttempt:true,pinKey:true,
       signal:AbortSignal.timeout(Math.min(5100,remaining())),onResponse:observe});
-    if(result.share_id||blocked||['auth','rate_limit','quota'].includes(result.failureKind)||
-       [401,403,429].includes(result.httpStatus))break;
+    if(result?.share_id)return result;
   }
   return result;
 }
@@ -301,8 +296,10 @@ export async function executeScloudMirrorJob(fileId, provider, env, uploadPolicy
         const quick=options.fastStart||options.ownerRepair;
         const recovered=!quick&&Number(claim.attempts)>1?await lookupDriveTotShare(driveId,onResponse):null;
         const result=quick
-          ? await initialDriveTot(driveId,env,options.deadline??now+23000,Number(claim.attempts)>1||!!options.ownerRepair,onResponse)
-          : recovered??await uploadToDrivetot(driveId,env,{singleAttempt:true,...requestOptions()});
+          ? await initialDriveTot(driveId,env,options.deadline??now+32000,Number(claim.attempts)>1||!!options.ownerRepair,onResponse)
+          : recovered??await uploadToDrivetot(driveId,env,Number(claim.attempts||1)===1
+              ? {retrySameKey:true,...requestOptions()}
+              : {singleAttempt:true,...requestOptions()});
         responseReceived();
         if (!result?.share_id || !/^[A-Za-z0-9_-]{4,200}$/.test(String(result.share_id))) {
           const kind = result?.failureKind === "quota" ? "quota" : result?.failureKind === "rate_limit" ? "rate_limit" : "uncertain";

@@ -113,14 +113,15 @@ export async function uploadToDrivetot(fileId, env, options = {}) {
     if (!fileId) throw new Error("Drivetot upload ke liye Google Drive File ID missing hai.");
     const keys = drivetotApiKeys(env);
     const start = startingKeyIndex(String(fileId), keys.length);
-    // With multiple keys, do a single bounded pass to avoid hammering the API.
-    // With the original single key, preserve the old 4-attempt quota retry.
-    const cycles = options.singleAttempt || keys.length > 1 ? 1 : 4;
+    // retrySameKey is used for the first job request: make four submissions
+    // against one selected key. Later job requests retain normal key rotation.
+    const retrySameKey = options.retrySameKey === true;
+    const cycles = retrySameKey ? 4 : (options.singleAttempt || keys.length > 1 ? 1 : 4);
     let lastResult = {failureKind: "uncertain", httpStatus: null};
 
     for (let cycle = 0; cycle < cycles; cycle++) {
         for (let offset = 0; offset < keys.length; offset++) {
-            if(options.pinKey && offset>0)break;
+            if((options.pinKey || retrySameKey) && offset>0)break;
             const keyIndex = (start + offset) % keys.length;
             const apiKey = keys[keyIndex];
             try {
@@ -142,6 +143,13 @@ export async function uploadToDrivetot(fileId, env, options = {}) {
                     return options.singleAttempt ? result : {...data,share_id:result.share_id};
                 }
                 lastResult = result;
+                if (retrySameKey) {
+                    // No link means consume the next attempt, regardless of error class.
+                    if (cycle + 1 < cycles && ["quota", "rate_limit"].includes(result.failureKind)) {
+                        await sleep(result.failureKind === "quota" ? 7000 : 5000);
+                    }
+                    break;
+                }
                 if(options.pinKey)return result;
 
                 if (["quota", "rate_limit", "auth"].includes(result.failureKind)) {
@@ -157,10 +165,13 @@ export async function uploadToDrivetot(fileId, env, options = {}) {
                 console.warn(`[DRIVETOT] Uncertain response from key slot ${keyIndex + 1}; no automatic re-upload.`);
                 return result;
             } catch {
-                // A timeout/network error cannot prove the upload was rejected.
-                return {failureKind: "uncertain", httpStatus: null};
+                // In retrySameKey mode, every no-link outcome consumes an attempt.
+                lastResult = {failureKind: "uncertain", httpStatus: null};
+                if (!retrySameKey) return lastResult;
+                break;
             }
         }
+        if (retrySameKey) continue;
         if (cycle + 1 < cycles && ["quota", "rate_limit"].includes(lastResult.failureKind)) {
             await sleep(lastResult.failureKind === "quota" ? 7000 : 5000);
         } else {
